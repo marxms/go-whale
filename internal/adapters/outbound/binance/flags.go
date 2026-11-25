@@ -11,12 +11,15 @@ import (
 // failure costs at most one small partition and the handshake stays short.
 const (
 	// maxStreamsPerConnection caps the number of @aggTrade streams placed on one
-	// combined-URL connection. 800 leaves the URL cap to split 500 symbols into
-	// two trade connections. The 100/125-stream experiment on 2026-11-23 raised
-	// the total connection count from 4 to 8-10 and put partition 0 into a
-	// 1-7 s reopen loop (38 closes in 25 min, all 1006); the two-connection
-	// layout plus pinned trade edges is the configuration that held the regime.
-	maxStreamsPerConnection = 800
+	// combined-URL connection. The URL budget alone allowed ~333 streams, but on
+	// 2026-11-25 a venue/network mass close left the 333-stream trade connection
+	// flapping (10+ short reconnects across distinct edges) while the 164-stream
+	// trade and 200-stream kline connections recovered. 250 splits the ~497 safe
+	// streams into 250+247 — the same three trade connections as before (risky
+	// plus two) — and keeps the largest below the size the venue tolerated in that
+	// event. The 100/125-stream experiment on 2026-11-23 had raised the count to
+	// 8-10 and reopened in a loop, so the connection count must not grow.
+	maxStreamsPerConnection = 250
 
 	// maxKlineStreamsPerConnection caps @kline streams on one connection. It is a SEPARATE
 	// budget because kline and aggTrade do not share the same tolerance. MEASURED 2026-11-24:
