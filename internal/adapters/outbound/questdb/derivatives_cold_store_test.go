@@ -40,7 +40,10 @@ type fakeLineSender struct {
 
 	current ilpLine
 	atErr   error
-	flushRr error
+	// atErrByTs rejects only the named bucket, reproducing a row-level ILP rejection while the
+	// rest of the batch is accepted.
+	atErrByTs map[int64]error
+	flushRr   error
 }
 
 func newFakeLineSender() *fakeLineSender { return &fakeLineSender{} }
@@ -93,6 +96,9 @@ func (f *fakeLineSender) BoolColumn(name string, val bool) questdb.LineSender {
 func (f *fakeLineSender) At(_ context.Context, ts time.Time) error {
 	if f.atErr != nil {
 		return f.atErr
+	}
+	if err := f.atErrByTs[ts.UnixMilli()]; err != nil {
+		return err
 	}
 	// THE PROTOCOL REFUSAL COMES OUT HERE, as in the real client: it accumulates `lastErr`
 	// and only returns it at `At()`, and the line is NOT emitted.

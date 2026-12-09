@@ -143,6 +143,8 @@ func TestNew_DefinesTheWholeMetricInventory(t *testing.T) {
 		"gowhale_binancesdk_reconnect_signals_dropped_total", "gowhale_binancesdk_resubscribe_incomplete_total",
 		"gowhale_binancesdk_resubscribe_unverified_total", "gowhale_binancesdk_dynamic_subscribe_deferred_total",
 		"gowhale_binancesdk_starvation_suppressed_reconnect_total",
+		"gowhale_binancesdk_edge_banned_total",
+		"gowhale_binancesdk_pong_errors_total",
 		"kline_feed_frames_total", "kline_feed_frames_rejected_total", "kline_feed_symbols_attached",
 		// realtime
 		"realtime_publish_dropped_total",
@@ -208,8 +210,8 @@ func TestNew_DefinesTheWholeMetricInventory(t *testing.T) {
 			t.Errorf("%s is missing from the exposition — the metric was renamed, dropped or never registered", name)
 		}
 	}
-	if len(expected) != 99 {
-		t.Fatalf("inventory has %d names, want the 99 definitions T44 moved", len(expected))
+	if len(expected) != 101 {
+		t.Fatalf("inventory has %d names, want the 101 definitions T44 moved", len(expected))
 	}
 	// The histogram bucket boundaries are part of the wire contract.
 	assertBuckets(t, reg, "gowhale_coinalyze_cycle_duration_seconds", []float64{30, 60, 120, 240, 480, 960, 1920, 3840, 7680, 15360})

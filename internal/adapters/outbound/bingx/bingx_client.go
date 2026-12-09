@@ -369,17 +369,21 @@ func (c *BingXClient) Unsubscribe(symbol string) error {
 		return nil
 	}
 	c.subsMu.Lock()
-
-	if !c.subscriptions[symbol] {
-		c.subsMu.Unlock()
-		return nil
-	}
-
+	subscribed := c.subscriptions[symbol]
 	delete(c.subscriptions, symbol)
 	delete(c.tradeBuffers, symbol)
 	c.subsMu.Unlock()
 
-	// Send unsubscribe message
+	// The classified-drop series dies with the symbol location, at the same teardown point
+	// as the buffer and BEFORE the unsubscribe frame: a failed frame must not leave a dead
+	// symbol's losses exported, and a re-subscription must not inherit them. It runs even
+	// when the subscription map no longer holds the symbol, so a retried teardown still
+	// converges; the delete is idempotent.
+	c.metrics.deleteTradesDroppedClassified(c.config.ExchangeID, c.canonicalMarketType().String(), symbol)
+
+	if !subscribed {
+		return nil
+	}
 	return c.sendUnsubscribe(symbol)
 }
 
@@ -980,19 +984,25 @@ func (c *BingXClient) cleanupOnError(err error) {
 	}
 }
 
+// canonicalMarketType maps the venue vocabulary to the canonical label. The config uses
+// "swap"; the metric carries "future", so BingX and Binance share one label. Increment and
+// cleanup MUST derive it through this one function, or the delete would target a label the
+// series never had and the cardinality would keep growing.
+func (c *BingXClient) canonicalMarketType() market.MarketType {
+	marketType := market.MarketType(c.config.MarketType)
+	if canonical, err := market.ParseMarketType(c.config.MarketType); err == nil {
+		marketType = canonical
+	}
+	return marketType
+}
+
 // recordDrop spends one local cleanup loss on the legacy counter and on the
 // classified series carrying reason, symbol, market and the real partition.
 // It never advances a provider-missing count: a cleanup discard is a LOCAL
 // loss and must not be reported as a gap the exchange caused.
 func (c *BingXClient) recordDrop(reason trade.DropReason, symbol string) uint64 {
 	total := c.tradesDropped.Add(1)
-	// The config uses the venue vocabulary ("swap"); the metric carries the
-	// canonical "future" so BingX and Binance share one label.
-	marketType := market.MarketType(c.config.MarketType)
-	if canonical, err := market.ParseMarketType(c.config.MarketType); err == nil {
-		marketType = canonical
-	}
-	c.metrics.incTradesDroppedClassified(c.config.ExchangeID, marketType.String(), symbol, c.partition, string(reason))
+	c.metrics.incTradesDroppedClassified(c.config.ExchangeID, c.canonicalMarketType().String(), symbol, c.partition, string(reason))
 	return total
 }
 

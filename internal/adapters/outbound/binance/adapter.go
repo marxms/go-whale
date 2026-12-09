@@ -77,10 +77,15 @@ type SDKClient struct {
 	reconnectCount atomic.Uint64
 	reconnecting   atomic.Bool
 	reconnectMu    sync.Mutex // protects re-subscription
-	// buffered(1), deduped. The request carries the PARTITION: an error on one combined-URL
-	// socket used to be routed as a string and lost its identity, so the handler closed both
-	// partitions for one partition's fault.
-	reconnectCh chan reconnectRequest
+	// reconnectQueue is the coalescing notice: buffered(1) notification plus a mutex-guarded
+	// pending request. A capacity-1 channel used to DROP the signal when one was already
+	// queued (measured reconnect_signals_dropped_total=64), leaving a dead partition with no
+	// recovery. The queue never drops: duplicates coalesce, conflicting partitions escalate
+	// to a fleet rebuild.
+	reconnectQueue *reconnectQueue
+	// edgeBreaker remembers short-lived peer closes per remote IP and removes a flapping edge
+	// from the dial rotation for 5 minutes (shared by every partition of this client).
+	edgeBreaker *binancews.EdgeBreaker
 	// Partition reconnect stability. The backoff engaged only on a FAILED dial; a dial that
 	// succeeded and died seconds later reset it. Measured in PRD on 2026-11-21: 7 reconnects
 	// in 17 s, each new socket alive 1-4 s, ~214k tape trades lost and repaired. A socket
@@ -88,8 +93,15 @@ type SDKClient struct {
 	partitionStabilityMu sync.Mutex
 	partitionUpSince     map[int]time.Time
 	partitionShortStreak map[int]int
-	dropLogMu            sync.Mutex
-	dropLogged           map[string]struct{}
+	// fleetUpSince is when the whole fleet last became live (initial connect or fleet rebuild).
+	// A coalesced fleet request (-1) observed before this instant names a failure the recovery
+	// already healed; replaying it would tear the fresh fleet down.
+	fleetUpSince time.Time
+	dropLogMu    sync.Mutex
+	dropLogged   map[string]struct{}
+	// dropLogOrder is the FIFO ring that bounds dropLogged to dropLogCap entries.
+	dropLogOrder []string
+	dropLogNext  int
 
 	// State
 	connected     atomic.Bool
@@ -164,7 +176,8 @@ func NewSDKClient(config streaming.ClientConfig, logs ...*slog.Logger) *SDKClien
 		combinedURLConnectEnabled: true,
 		livenessLedgerEnabled:     true,
 		netdiag:                   netdiag.New(),
-		reconnectCh:               make(chan reconnectRequest, 1),
+		reconnectQueue:            newReconnectQueue(),
+		edgeBreaker:               binancews.NewEdgeBreaker(),
 		partitionUpSince:          make(map[int]time.Time),
 		partitionShortStreak:      make(map[int]int),
 		ctx:                       ctx,
@@ -209,28 +222,17 @@ type reconnectRequest struct {
 	delayed bool
 }
 
-// requestReconnect signals the reconnect worker without blocking (deduped by the buffered channel).
+// requestReconnect signals the reconnect worker without blocking. The queue coalesces
+// duplicates but NEVER drops: a signal that arrives while another is pending or while a
+// reconnect is running stays pending for the next worker pass.
 func (c *SDKClient) requestReconnect(partition int, reason string) {
-	select {
-	case c.reconnectCh <- reconnectRequest{partition: partition, reason: reason, at: time.Now()}:
-	default:
-		// A reconnect is already queued/running — the signal was dropped.
-		// Surface it as a metric so reconnect churn is observable.
-		c.metrics.incReconnectSignalDropped(venueBinance, marketTypeFuture)
-	}
+	c.reconnectQueue.signal(reconnectRequest{partition: partition, reason: reason, at: time.Now()})
 }
 
 // reconnectWorker runs reconnects OUTSIDE connWg so Connect()->connWg.Wait() never self-joins.
 func (c *SDKClient) reconnectWorker() {
 	defer c.wg.Done()
-	for {
-		select {
-		case <-c.ctx.Done():
-			return
-		case req := <-c.reconnectCh:
-			c.reconnectAndResubscribe(req)
-		}
-	}
+	c.runReconnectWorker(c.ctx, c.reconnectQueue, c.reconnectAndResubscribe)
 }
 
 // ensureConnected thread-safely connects if not already connected.
@@ -282,7 +284,9 @@ func (c *SDKClient) connectLocked(ctx context.Context) error {
 		binancews.WithRoute(routeFor(venueBinance, marketTypeFuture, streamClassTrade)),
 		binancews.WithPinnedEdges(c.tradeWSEdges),
 		binancews.WithReadIdle(readIdleFor(venueBinance, marketTypeFuture)),
-		binancews.WithComponent("trade"))
+		binancews.WithComponent("trade"),
+		binancews.WithEdgeBreaker(c.edgeBreaker),
+		binancews.WithEdgeBanObserver(func() { c.metrics.incEdgeBanned(venueBinance, marketTypeFuture) }))
 	if err := connectMarketStream(ctx, c.ctx, conn, nil); err != nil {
 		return fmt.Errorf("binance websocket connect failed: %w", err)
 	}
@@ -310,6 +314,9 @@ func (c *SDKClient) markConnectedLocked() {
 	c.connected.Store(true)
 	c.lastMessageAt.Store(time.Now())
 	c.connectTime.Store(time.Now())
+	// The whole fleet is live now; a queued fleet request observed before this instant names a
+	// failure this connect already healed.
+	c.markFleetUp()
 	// Arm the resubscribe-grace anchor before (re)starting the monitor so a tick right
 	// after connect cannot fire a spurious stall. Set here (not only in the combined path)
 	// so the empty-connect and initial-connect paths get the grace too.
@@ -514,7 +521,9 @@ func (c *SDKClient) newFuturesWS(id int) *binancews.Connection {
 		binancews.WithRoute(routeFor(venueBinance, marketTypeFuture, streamClassTrade)),
 		binancews.WithPinnedEdges(c.tradeWSEdges),
 		binancews.WithReadIdle(readIdleFor(venueBinance, marketTypeFuture)),
-		binancews.WithComponent("trade"))
+		binancews.WithComponent("trade"),
+		binancews.WithEdgeBreaker(c.edgeBreaker),
+		binancews.WithEdgeBanObserver(func() { c.metrics.incEdgeBanned(venueBinance, marketTypeFuture) }))
 }
 
 // connectAndResubscribeCombined performs the combined-URL reconnect: it (re)builds one SDK
@@ -764,6 +773,9 @@ func (c *SDKClient) Unsubscribe(symbol string) error {
 	}
 
 	c.buffers.Remove(symbol)
+	// One line, same teardown point as the buffer state: the classified-drop series dies with
+	// the location instead of waiting for a TTL (rationale in the prometheus port wiring).
+	c.metrics.deleteTradesDroppedClassified(venueBinance, marketTypeFuture, symbol)
 	if c.livenessLedgerEnabled {
 		c.ledger.Forget(symbol)
 	}
@@ -854,21 +866,42 @@ func recordResubscribeOutcome(metrics Metrics, market string, total, resubscribe
 //
 // The caller holds reconnectMu and has set reconnecting, so this cannot race a fleet rebuild.
 // partitionReconnectDelay returns how long a reconnect must wait before dialing. A socket
-// that lived at least the stability floor resets the streak and dials at once; a short-lived
-// one pays the same exponential backoff a failed dial pays, so a flapping endpoint cannot turn
-// into a reconnect storm.
+// that lived at least the stability floor resets the streak and pays only a floorless jitter;
+// a short-lived one pays FULL JITTER between the 5 s floor and an exponentially growing
+// ceiling capped at 60 s. The floor is the measured fix: 42% of retained closes were on
+// sockets younger than 30 s, redialed in sequence (1.2 s, 1.3 s, 1.4 s...), which turns one
+// flapping edge into the partition's outage.
 func partitionReconnectDelay(upFor time.Duration, streak int) time.Duration {
-	if streak <= 0 || upFor >= reconnectStabilityFloor {
-		return 0
+	return partitionReconnectDelayJitter(upFor, streak, rand.Float64()) //nolint:gosec // G404: reconnect jitter only.
+}
+
+// partitionReconnectDelayJitter is the deterministic core, with jitter in [0,1].
+func partitionReconnectDelayJitter(upFor time.Duration, streak int, jitter float64) time.Duration {
+	if jitter < 0 {
+		jitter = 0
 	}
-	delay := reconnectBackoffBase
-	for i := 1; i < streak; i++ {
-		delay = time.Duration(float64(delay) * reconnectBackoffRate)
-		if delay >= reconnectBackoffMax {
-			return reconnectBackoffMax
-		}
+	if jitter > 1 {
+		jitter = 1
 	}
-	return delay
+	if upFor >= reconnectStabilityFloor {
+		// No floor for a socket that proved stable, but the fleet must not dial in lockstep.
+		return time.Duration(jitter * float64(reconnectStableJitter))
+	}
+	if streak < 1 {
+		streak = 1
+	}
+	// The jitter window starts at the floor and doubles per short-lived failure, capped.
+	window := reconnectShortFloor
+	for i := 1; i < streak && window < reconnectShortCeil; i++ {
+		window *= 2
+	}
+	if window > reconnectShortCeil {
+		window = reconnectShortCeil
+	}
+	if window <= reconnectShortFloor {
+		return reconnectShortFloor
+	}
+	return reconnectShortFloor + time.Duration(jitter*float64(window-reconnectShortFloor))
 }
 
 // notePartitionReconnect classifies the previous socket's lifetime and arms the stability
@@ -883,7 +916,6 @@ func (c *SDKClient) notePartitionReconnect(pid int, at time.Time) (time.Duration
 		c.partitionShortStreak = make(map[int]int)
 	}
 	up, seen := c.partitionUpSince[pid]
-	next := c.partitionShortStreak[pid] + 1
 	upFor := time.Duration(0)
 	if seen {
 		if at.IsZero() {
@@ -891,12 +923,30 @@ func (c *SDKClient) notePartitionReconnect(pid int, at time.Time) (time.Duration
 		}
 		upFor = at.Sub(up)
 	}
-	if delay := partitionReconnectDelay(upFor, next); delay > 0 {
-		c.partitionShortStreak[pid] = next
-		return delay, next
+	if upFor >= reconnectStabilityFloor {
+		c.partitionShortStreak[pid] = 0
+		return partitionReconnectDelay(upFor, 0), 0
 	}
-	c.partitionShortStreak[pid] = 0
-	return 0, 0
+	next := c.partitionShortStreak[pid] + 1
+	c.partitionShortStreak[pid] = next
+	return partitionReconnectDelay(upFor, next), next
+}
+
+// fleetAlreadyRestored reports whether the whole fleet became live AFTER the request was
+// observed. A fleet request names failures the recovery already healed; replaying it would
+// tear down the fleet that just came up.
+func (c *SDKClient) fleetAlreadyRestored(at time.Time) bool {
+	c.partitionStabilityMu.Lock()
+	defer c.partitionStabilityMu.Unlock()
+	return !c.fleetUpSince.IsZero() && c.fleetUpSince.After(at)
+}
+
+// markFleetUp records the instant the whole fleet became live. Called on every successful
+// connect (initial or rebuild), which is exactly the recovery a fleet request can be stale to.
+func (c *SDKClient) markFleetUp() {
+	c.partitionStabilityMu.Lock()
+	c.fleetUpSince = time.Now()
+	c.partitionStabilityMu.Unlock()
 }
 
 // partitionAlreadyRestored reports whether the partition's live socket was established AFTER the
@@ -1060,11 +1110,20 @@ func (c *SDKClient) reconnectAndResubscribe(req reconnectRequest) {
 	reason := req.reason
 
 	// A request older than the live socket is stale: the partition was already restored after
-	// the error that produced it. Processing it would tear down a healthy connection.
-	if req.partition >= 0 && !req.at.IsZero() && c.partitionAlreadyRestored(req.partition, req.at) {
-		logger.OrDiscard(c.log).Debug("binance sdk: stale reconnect request ignored",
-			"partition", req.partition, "reason", reason)
-		return
+	// the error that produced it. Processing it would tear down a healthy connection. The same
+	// holds for a coalesced FLEET request (-1): once the fleet is up, replaying the failures it
+	// coalesced would close the fresh fleet and take the just-restored partitions down.
+	if !req.at.IsZero() {
+		if req.partition >= 0 && c.partitionAlreadyRestored(req.partition, req.at) {
+			logger.OrDiscard(c.log).Debug("binance sdk: stale reconnect request ignored",
+				"partition", req.partition, "reason", reason)
+			return
+		}
+		if req.partition < 0 && c.fleetAlreadyRestored(req.at) {
+			logger.OrDiscard(c.log).Debug("binance sdk: stale fleet reconnect request ignored",
+				"reason", reason)
+			return
+		}
 	}
 
 	// The stability delay is taken BEFORE the reconnect lock and the reconnecting flag: a
@@ -1079,27 +1138,20 @@ func (c *SDKClient) reconnectAndResubscribe(req reconnectRequest) {
 			time.AfterFunc(delay, func() {
 				select {
 				case <-c.ctx.Done():
-				case c.reconnectCh <- req:
 				default:
-					c.metrics.incReconnectSignalDropped(venueBinance, marketTypeFuture)
+					c.reconnectQueue.signal(req)
 				}
 			})
 			return
 		}
 	}
 
-	if c.reconnecting.Load() {
-		// Warn so the skip is visible under log_level=warn.
-		logger.OrDiscard(c.log).Warn("binance sdk: reconnect already in progress; skipping")
-		return
-	}
+	// Serialized by reconnectMu: a second caller waits instead of DROPPING its request. The
+	// old reconnecting check returned here, discarding the work whenever another caller (or a
+	// future one) held the flag; the mutex is the real exclusion.
 	c.reconnectMu.Lock()
 	defer c.reconnectMu.Unlock()
 
-	// Double-check after acquiring lock
-	if c.reconnecting.Load() {
-		return
-	}
 	c.reconnecting.Store(true)
 	defer c.reconnecting.Store(false)
 
@@ -1274,13 +1326,9 @@ func (c *SDKClient) reconnectAndResubscribe(req reconnectRequest) {
 		WithMetadata("total_reconnects", c.reconnectCount.Load()).
 		Log()
 
-	// Drain any reconnect signal queued WHILE this reconnect was running.
-	// Otherwise a stale signal would immediately trigger a redundant reconnect that
-	// tears down the connection we just rebuilt. Non-blocking single-slot drain.
-	select {
-	case <-c.reconnectCh:
-	default:
-	}
+	// A reconnect signal that arrived WHILE this reconnect was running is intentionally NOT
+	// drained: it stays in the coalescing queue and the worker consumes it next. The stale
+	// guard (partitionAlreadyRestored) discards the ones this reconnect already healed.
 
 	// Gap recovery is enqueued via the deferred triggerGapRecovery registered after
 	// the disconnect time was recorded — it fires on success and on every early return.
@@ -1490,15 +1538,29 @@ func (c *SDKClient) recordDrop(reason trade.DropReason, symbol string, partition
 // firstDropLog reports whether this (reason, symbol, partition) is being logged
 // for the first time. The counter keeps every loss; the log keeps one line per
 // location so a sustained condition cannot drown the evidence that it started.
+// The set is bounded by dropLogCap with FIFO eviction: an evicted location may log
+// once more, which is preferable to an unbounded map on a long-lived process.
 func (c *SDKClient) firstDropLog(reason trade.DropReason, symbol string, partition int) bool {
 	c.dropLogMu.Lock()
 	defer c.dropLogMu.Unlock()
 	if c.dropLogged == nil {
-		c.dropLogged = make(map[string]struct{})
+		c.dropLogged = make(map[string]struct{}, dropLogCap)
+		c.dropLogOrder = make([]string, 0, dropLogCap)
 	}
 	key := string(reason) + "|" + symbol + "|" + strconv.Itoa(partition)
 	if _, exists := c.dropLogged[key]; exists {
 		return false
+	}
+	if len(c.dropLogged) >= dropLogCap {
+		evicted := c.dropLogOrder[c.dropLogNext]
+		delete(c.dropLogged, evicted)
+		c.dropLogOrder[c.dropLogNext] = key
+		c.dropLogNext = (c.dropLogNext + 1) % dropLogCap
+	} else {
+		c.dropLogOrder = append(c.dropLogOrder, key)
+		if len(c.dropLogOrder) == dropLogCap {
+			c.dropLogNext = 0
+		}
 	}
 	c.dropLogged[key] = struct{}{}
 	return true

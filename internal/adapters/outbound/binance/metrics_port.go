@@ -3,23 +3,35 @@ package binancesdk
 // Metrics is the Binance adapter's observability port. Every field is a function so the
 // owning package never imports Prometheus and a zero value is a usable no-op.
 type Metrics struct {
-	GoroutinesTotal               func(exchange, marketType string, n float64)
-	ReconnectAttemptsTotal        func(exchange, marketType, reason string)
-	ReconnectFailuresTotal        func(exchange, marketType string)
-	DisconnectCauseTotal          func(exchange, marketType, cause string)
-	LastMessageAgeSeconds         func(exchange, marketType string, age float64)
-	PartitionStaleFraction        func(exchange, marketType, partition string, fraction float64)
-	PartitionStaleFractionDelete  func(exchange, marketType string)
-	HealthState                   func(exchange, marketType string, state float64)
-	MessagesInTotal               func(exchange, marketType string)
-	TradesDroppedTotal            func(exchange, marketType string)
-	TradesDroppedClassified       func(exchange, marketType, symbol string, partition int, reason string)
+	GoroutinesTotal              func(exchange, marketType string, n float64)
+	ReconnectAttemptsTotal       func(exchange, marketType, reason string)
+	ReconnectFailuresTotal       func(exchange, marketType string)
+	DisconnectCauseTotal         func(exchange, marketType, cause string)
+	LastMessageAgeSeconds        func(exchange, marketType string, age float64)
+	PartitionStaleFraction       func(exchange, marketType, partition string, fraction float64)
+	PartitionStaleFractionDelete func(exchange, marketType string)
+	HealthState                  func(exchange, marketType string, state float64)
+	MessagesInTotal              func(exchange, marketType string)
+	TradesDroppedTotal           func(exchange, marketType string)
+	TradesDroppedClassified      func(exchange, marketType, symbol string, partition int, reason string)
+	// TradesDroppedClassifiedDelete removes every classified-drop series of one symbol
+	// (all partitions and reasons). Cleanup is bound to Unsubscribe, not to a TTL: the
+	// series is keyed by symbol+partition+reason, so a TTL would keep exporting a dead
+	// symbol's losses and hand them to the next subscription under the same labels. The
+	// delete is idempotent, so repeated teardown is safe.
+	TradesDroppedClassifiedDelete func(exchange, marketType, symbol string)
 	TradesIngestedTotal           func(exchange, marketType string)
 	ReconnectSignalsDropped       func(exchange, marketType string)
 	ResubscribeIncompleteTotal    func(exchange, marketType string, n float64)
 	ResubscribeUnverifiedTotal    func(exchange, marketType string, n float64)
 	DynamicSubscribeDeferredTotal func(exchange, marketType string)
 	StarvationSuppressedTotal     func(exchange, marketType string)
+	// EdgeBannedTotal counts new per-edge circuit breakers armed by short-lived peer closes.
+	// It has no IP label: the cardinality belongs to the venue's DNS, not to the metric.
+	EdgeBannedTotal func(exchange, marketType string)
+	// PongErrorsTotal counts unanswered client pings (and failed pong writes) reported by the
+	// transport's close evidence. Low cardinality: no edge/IP label.
+	PongErrorsTotal func(exchange, marketType string, n float64)
 
 	KlineFramesTotal     func(exchange, marketType string)
 	KlineFramesRejected  func(exchange, marketType string)
@@ -115,6 +127,12 @@ func (m Metrics) incTradesDroppedClassified(exchange, marketType, symbol string,
 	}
 }
 
+func (m Metrics) deleteTradesDroppedClassified(exchange, marketType, symbol string) {
+	if m.TradesDroppedClassifiedDelete != nil {
+		m.TradesDroppedClassifiedDelete(exchange, marketType, symbol)
+	}
+}
+
 func (m Metrics) incTradesIngested(exchange, marketType string) {
 	if m.TradesIngestedTotal != nil {
 		m.TradesIngestedTotal(exchange, marketType)
@@ -148,6 +166,18 @@ func (m Metrics) incDynamicSubscribeDeferred(exchange, marketType string) {
 func (m Metrics) incStarvationSuppressed(exchange, marketType string) {
 	if m.StarvationSuppressedTotal != nil {
 		m.StarvationSuppressedTotal(exchange, marketType)
+	}
+}
+
+func (m Metrics) incEdgeBanned(exchange, marketType string) {
+	if m.EdgeBannedTotal != nil {
+		m.EdgeBannedTotal(exchange, marketType)
+	}
+}
+
+func (m Metrics) addPongErrors(exchange, marketType string, n float64) {
+	if m.PongErrorsTotal != nil {
+		m.PongErrorsTotal(exchange, marketType, n)
 	}
 }
 

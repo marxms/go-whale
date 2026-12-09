@@ -3,6 +3,8 @@ package engine
 import (
 	"context"
 	"errors"
+	"reflect"
+	"sort"
 	"testing"
 	"time"
 
@@ -37,10 +39,18 @@ type fakeScanner struct {
 	gaps    int
 	present int
 	err     error
+	// scopes records the arguments of every call, including the optional active set.
+	scopes []scannedScope
 }
 
-func (f *fakeScanner) ScanScopeCompleteness(_ context.Context, _, _, _ string) (candle.ScopeCompleteness, error) {
+type scannedScope struct {
+	exchange, marketType string
+	active               map[string]struct{}
+}
+
+func (f *fakeScanner) ScanScopeCompleteness(_ context.Context, exchange, marketType, _ string, active map[string]struct{}) (candle.ScopeCompleteness, error) {
 	f.calls++
+	f.scopes = append(f.scopes, scannedScope{exchange: exchange, marketType: marketType, active: active})
 	return candle.ScopeCompleteness{
 		MissingBuckets:  f.missing,
 		SymbolsWithGaps: f.gaps,
@@ -91,4 +101,39 @@ func TestColdCompletenessMonitor_scanOnce(t *testing.T) {
 			t.Fatalf("per-scope errors should not abort scanOnce, got %v", err)
 		}
 	})
+}
+
+// TestColdCompletenessMonitor_PassesOnlyTheScopesActiveSymbols is the consumer half of the
+// delisted-symbol fix. The scan can only exempt an inactive symbol if the monitor tells it
+// which symbols are still subscribed; the list is already in hand, so this costs no query.
+func TestColdCompletenessMonitor_PassesOnlyTheScopesActiveSymbols(t *testing.T) {
+	tfReg := candle.NewTimeframeRegistry([]string{"1h"})
+	lister := &fakeLister{symbols: []redisstore.SymbolInfo{
+		{Exchange: "binance", MarketType: "future", Symbol: "BTC/USDT"},
+		{Exchange: "binance", MarketType: "future", Symbol: "ETH/USDT"},
+		{Exchange: "bingx", MarketType: "swap", Symbol: "SOL/USDT"},
+	}}
+	scanner := &fakeScanner{}
+	m := NewColdCompletenessMonitor(scanner, lister, tfReg, time.Minute)
+	if err := m.scanOnce(context.Background()); err != nil {
+		t.Fatalf("scanOnce: %v", err)
+	}
+	want := map[[2]string][]string{
+		{"binance", "future"}: {"BTC/USDT", "ETH/USDT"},
+		{"bingx", "swap"}:     {"SOL/USDT"},
+	}
+	if scanner.calls != len(want) {
+		t.Fatalf("scope scans=%d want %d", scanner.calls, len(want))
+	}
+	for _, scanned := range scanner.scopes {
+		got := make([]string, 0, len(scanned.active))
+		for symbol := range scanned.active {
+			got = append(got, symbol)
+		}
+		sort.Strings(got)
+		if expected := want[[2]string{scanned.exchange, scanned.marketType}]; !reflect.DeepEqual(got, expected) {
+			t.Fatalf("scope %s/%s active set=%v want %v (nil would exempt nobody)",
+				scanned.exchange, scanned.marketType, got, expected)
+		}
+	}
 }

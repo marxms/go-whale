@@ -19,7 +19,10 @@ import (
 // coldGapScanner is the cold-store capability the monitor needs (one aggregated query
 // per scope). The durable adapter implements it.
 type coldGapScanner interface {
-	ScanScopeCompleteness(ctx context.Context, exchange, marketType, timeframe string) (candle.ScopeCompleteness, error)
+	// activeSymbols is optional: nil counts every symbol found in the cold tier, while a
+	// non-nil set marks which symbols are still subscribed and therefore expected to keep
+	// closing buckets. A symbol outside it still reports INTERIOR gaps, never the tail.
+	ScanScopeCompleteness(ctx context.Context, exchange, marketType, timeframe string, activeSymbols map[string]struct{}) (candle.ScopeCompleteness, error)
 }
 
 // activeSymbolLister lists currently-subscribed symbols. *redisstore.RedisStore implements it.
@@ -92,15 +95,23 @@ func (m *ColdCompletenessMonitor) scanOnce(ctx context.Context) error {
 
 	// Distinct (exchange, market_type) scopes AND their symbol counts. The count is the
 	// denominator the absence check needs; it comes from the list already in hand, so
-	// detecting "the cold tier answered with nothing" costs no additional query.
+	// detecting "the cold tier answered with nothing" costs no additional query. The symbol
+	// SET rides along: the scan needs it to stop counting the tail of a delisted symbol,
+	// which would otherwise report a permanent hole.
 	scopeSymbols := make(map[[2]string]int)
+	activeByScope := make(map[[2]string]map[string]struct{})
 	for _, s := range symbols {
-		scopeSymbols[[2]string{s.Exchange, s.MarketType}]++
+		scope := [2]string{s.Exchange, s.MarketType}
+		scopeSymbols[scope]++
+		if activeByScope[scope] == nil {
+			activeByScope[scope] = make(map[string]struct{})
+		}
+		activeByScope[scope][s.Symbol] = struct{}{}
 	}
 
 	for scope, expected := range scopeSymbols {
 		for _, tf := range m.tfReg.All() {
-			res, err := m.cold.ScanScopeCompleteness(ctx, scope[0], scope[1], tf)
+			res, err := m.cold.ScanScopeCompleteness(ctx, scope[0], scope[1], tf, activeByScope[scope])
 			if err != nil {
 				logger.OrDiscard(m.log).Warn("cold completeness: scope scan failed",
 					"exchange", scope[0], "market_type", scope[1], "timeframe", tf, "error", err)

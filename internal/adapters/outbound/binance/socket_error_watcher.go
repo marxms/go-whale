@@ -108,6 +108,11 @@ func recordTransportError(
 		}
 		evidence = conn.CloseEvidence()
 	}
+	// Count the pong path explicitly: a pong timeout is the local heartbeat proving the peer
+	// stopped answering, and it must be visible without reading the close log.
+	if evidence.PongErrors > 0 {
+		metrics.addPongErrors(venueBinance, market, float64(evidence.PongErrors))
+	}
 	logger.OrDiscard(log).Warn("binance ws: partition socket error; triggering immediate reconnect",
 		"market_type", market,
 		"component", evidence.Component,

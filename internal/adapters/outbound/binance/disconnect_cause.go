@@ -9,6 +9,8 @@ import (
 	"syscall"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/marxms/go-whale/internal/adapters/outbound/binancews"
 )
 
 // classifyDisconnect maps a WebSocket read error into a low-cardinality cause
@@ -33,6 +35,11 @@ import (
 func classifyDisconnect(err error) string {
 	if err == nil {
 		return "none"
+	}
+	// Our own heartbeat is the most specific signal: the peer stopped answering OUR ping,
+	// which is different from a generic idle timeout or a close frame.
+	if errors.Is(err, binancews.ErrPongTimeout) {
+		return "pong_timeout"
 	}
 	// A WebSocket close frame carries the most specific signal — check it first.
 	var closeErr *websocket.CloseError

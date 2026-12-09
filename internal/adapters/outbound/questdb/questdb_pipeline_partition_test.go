@@ -194,7 +194,72 @@ func TestPipelinePartition_UnsentFailureCanRetryOnlyUnconfirmedDay(t *testing.T)
 	}
 }
 
-func TestPipelinePartition_LostACKFencesWithoutReplay(t *testing.T) {
+// TestPipelinePartition_QuarantinedDayDoesNotBlockTheNextDay is the guard for the second half
+// of the 2026-12-07 stall: an uncertain DAY used to stay at the head of pendingDays forever,
+// which stopped the flush loop from reading its channel and killed every admission behind it.
+// The DAY must leave the retry path (the REST repair covers its buckets) and the next DAY must
+// flow through the same worker.
+func TestPipelinePartition_QuarantinedDayDoesNotBlockTheNextDay(t *testing.T) {
+	s := &dayScriptStore{submitErrors: []error{&candle.ColdWriteUncertainError{Err: errors.New("lost ACK")}}}
+	p := NewPipeline(s, 16, time.Hour)
+	day := int64(24 * time.Hour / time.Millisecond)
+	key := mustSeriesKey("binance", "future", "BTC/USDT", "5m")
+	first := []candleEntry{{Exchange: "binance", MarketType: "future", Symbol: "BTC/USDT", Timeframe: "5m", Candle: candle.Candle{Timestamp: 0, Close: 1}}}
+	next := []candleEntry{{Exchange: "binance", MarketType: "future", Symbol: "BTC/USDT", Timeframe: "5m", Candle: candle.Candle{Timestamp: day, Close: 2}}}
+	if p.flushWorkerTurn(first) {
+		t.Fatal("an uncertain DAY was reported as confirmed progress")
+	}
+	if !p.flushWorkerTurn(nil) {
+		t.Fatal("the quarantined DAY kept the worker fenced")
+	}
+	if p.Stats().RetryLen != 0 || p.Stats().PendingDays != 0 {
+		t.Fatalf("quarantined DAY stayed in the retry path: %+v", p.Stats())
+	}
+	if len(s.submissions) != 1 {
+		t.Fatalf("quarantined DAY was resent: submissions=%d", len(s.submissions))
+	}
+	if !p.flushWorkerTurn(next) {
+		t.Fatal("the next DAY was not processed while the first was quarantined")
+	}
+	if len(s.submissions) != 2 || p.Stats().Flushed != 1 || p.Stats().Blocked {
+		t.Fatalf("next DAY did not flow after quarantine: submissions=%d stats=%+v", len(s.submissions), p.Stats())
+	}
+	if got := s.submissions[1][key]; len(got) != 1 || got[0].Close != 2 {
+		t.Fatalf("next DAY payload changed: %+v", got)
+	}
+	if p.Stats().Quarantined != 1 || p.Stats().QuarantineRows != 1 {
+		t.Fatalf("quarantine is invisible: %+v", p.Stats())
+	}
+}
+
+// TestPipelinePartition_QuarantineIsBounded keeps the retained payloads from growing without
+// limit across a long repair window: past coldQuarantineDays the oldest DAY is dropped, newest
+// kept, and the pipeline remains live.
+func TestPipelinePartition_QuarantineIsBounded(t *testing.T) {
+	s := &dayScriptStore{}
+	for range coldQuarantineDays + 2 {
+		s.submitErrors = append(s.submitErrors, &candle.ColdWriteUncertainError{Err: errors.New("lost ACK")})
+	}
+	p := NewPipeline(s, 16, time.Hour)
+	day := int64(24 * time.Hour / time.Millisecond)
+	for i := range coldQuarantineDays + 2 {
+		entry := candleEntry{
+			Exchange: "binance", MarketType: "future", Symbol: "BTC/USDT", Timeframe: "5m",
+			Candle: candle.Candle{Timestamp: int64(i) * day, Close: 1},
+		}
+		if p.flushWorkerTurn([]candleEntry{entry}) {
+			t.Fatalf("DAY %d was confirmed while every flush was uncertain", i)
+		}
+		if !p.flushWorkerTurn(nil) {
+			t.Fatalf("DAY %d was not quarantined", i)
+		}
+	}
+	if got := p.Stats(); got.Quarantined != coldQuarantineDays || got.QuarantineRows != coldQuarantineDays || got.RetryLen != 0 || got.Blocked {
+		t.Fatalf("quarantine not bounded/live: %+v", got)
+	}
+}
+
+func TestPipelinePartition_LostACKQuarantinesWithoutReplay(t *testing.T) {
 	s := &dayScriptStore{submitErrors: []error{&candle.ColdWriteUncertainError{Err: errors.New("lost ACK")}}}
 	p := NewPipeline(s, 16, time.Hour)
 	blocked, pending := 0.0, 0.0
@@ -204,11 +269,22 @@ func TestPipelinePartition_LostACKFencesWithoutReplay(t *testing.T) {
 	})
 	_, _ = blocked, pending
 	p.flushBatches(scriptedEntries())
-	for range 3 {
-		p.flushBatches(nil)
+	if len(s.submissions) != 1 || p.Stats().Quarantined != 0 || p.Stats().RetryLen != 4 {
+		t.Fatalf("discovery of the lost ACK advanced or replayed the tail: calls=%d stats=%+v", len(s.submissions), p.Stats())
 	}
-	if len(s.submissions) != 1 || s.captures != 0 || p.Stats().Flushed != 0 || p.Stats().RetryLen != 4 || p.Stats().BlockedPhase != "UNCERTAIN" {
-		t.Fatalf("uncertain write replayed/marked successful: calls=%d stats=%+v", len(s.submissions), p.Stats())
+	p.flushBatches(nil)
+	// The next attempt quarantines DAY1; the two DAYs behind it must still commit.
+	if len(s.submissions) != 3 || s.captures != 2 || p.Stats().Flushed != 3 || p.Stats().RetryLen != 0 || p.Stats().Blocked || p.Stats().Quarantined != 1 {
+		t.Fatalf("uncertain write stopped the tier or was replayed: calls=%d stats=%+v", len(s.submissions), p.Stats())
+	}
+	day := int64(24 * time.Hour / time.Millisecond)
+	key := mustSeriesKey("binance", "future", "BTC/USDT", "5m")
+	if got := s.submissions[1][key]; len(got) != 2 || got[0].Timestamp != day {
+		t.Fatalf("DAY behind the quarantine did not flow: %+v", got)
+	}
+	p.flushBatches(nil)
+	if len(s.submissions) != 3 {
+		t.Fatalf("quarantined DAY was resent: submissions=%d", len(s.submissions))
 	}
 }
 

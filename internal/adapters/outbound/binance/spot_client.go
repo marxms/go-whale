@@ -433,6 +433,9 @@ func (c *SpotSDKClient) Unsubscribe(symbol string) error {
 	}
 
 	c.buffers.Remove(symbol)
+	// Same teardown point as the futures client: the symbol location's classified-drop
+	// series is deleted rather than left to a TTL (rationale in the prometheus port wiring).
+	c.metrics.deleteTradesDroppedClassified(venueBinance, marketTypeSpot, symbol)
 	logger.OrDiscard(c.log).Info("unsubscribed", "symbol", symbol, "stream", "@aggTrade", "market_type", marketTypeSpot)
 	return nil
 }

@@ -51,15 +51,17 @@ func (t realAdmissionTimer) C() <-chan time.Time { return t.Timer.C }
 
 // PipelineStats exposes operational metrics for the QuestDB pipeline.
 type PipelineStats struct {
-	Flushed      int64  `json:"flushed"`
-	Dropped      int64  `json:"dropped"`
-	Pending      int    `json:"pending"`
-	Errors       int64  `json:"errors"`
-	Retried      int64  `json:"retried"`
-	RetryLen     int    `json:"retry_queue_len"`
-	Blocked      bool   `json:"blocked"`
-	BlockedPhase string `json:"blocked_phase,omitempty"`
-	PendingDays  int    `json:"pending_days"`
+	Flushed        int64  `json:"flushed"`
+	Dropped        int64  `json:"dropped"`
+	Pending        int    `json:"pending"`
+	Errors         int64  `json:"errors"`
+	Retried        int64  `json:"retried"`
+	RetryLen       int    `json:"retry_queue_len"`
+	Blocked        bool   `json:"blocked"`
+	BlockedPhase   string `json:"blocked_phase,omitempty"`
+	PendingDays    int    `json:"pending_days"`
+	Quarantined    int    `json:"quarantined_days"`
+	QuarantineRows int    `json:"quarantine_rows"`
 }
 
 // Pipeline accumulates closed candles and flushes them to QuestDB in batches.
@@ -76,11 +78,16 @@ type Pipeline struct {
 
 	// Pending work remains owned by the single flush loop until its DAY is applied.
 	// RAM ownership is unchanged: this is not a durable outbox.
-	pendingDays      []*coldDayWrite
-	stateMu          sync.Mutex
-	pendingRows      int
-	pendingCount     int
-	blockedPhase     string
+	pendingDays  []*coldDayWrite
+	stateMu      sync.Mutex
+	pendingRows  int
+	pendingCount int
+	blockedPhase string
+	// quarantined retains outcome-uncertain DAYs that will NEVER be resent; the REST repair
+	// owns their buckets. It is bounded by coldQuarantineDays. Only the flush loop mutates it.
+	quarantined      []*coldDayWrite
+	quarantineDays   int
+	quarantineRows   int
 	changed          chan struct{}
 	waiters          int
 	stallSince       time.Time
@@ -313,19 +320,28 @@ func (p *Pipeline) Stop(ctx context.Context) {
 		cancel()
 	}
 	retryQueued := p.retryLen()
+	stats := p.Stats()
 	logger.OrDiscard(p.log).Info("questdb pipeline stopped",
 		"flushed", p.flushed.Load(),
 		"dropped", p.dropped.Load(),
 		"errors", p.errors.Load(),
 		"retried", p.retried.Load(),
-		"retry_queued", retryQueued)
+		"retry_queued", retryQueued,
+		"quarantined_days", stats.Quarantined,
+		"quarantine_rows", stats.QuarantineRows)
 	if retryQueued > 0 {
 		logger.OrDiscard(p.log).Error("questdb pipeline shutdown left candles unconfirmed in the cold tier",
-			"unconfirmed", retryQueued, "phase", p.Stats().BlockedPhase)
+			"unconfirmed", retryQueued, "phase", stats.BlockedPhase)
+	}
+	if stats.Quarantined > 0 {
+		logger.OrDiscard(p.log).Error("questdb pipeline shutdown left quarantined DAYs; the REST repair owns their buckets",
+			"quarantined_days", stats.Quarantined, "rows", stats.QuarantineRows)
 	}
 }
 
 // retryLen includes the unconfirmed DAY and its unsent tail, never a confirmed prefix.
+// Quarantined DAYs are excluded on purpose: they are never retried, and Stats reports them
+// separately so an operator can reconcile them through the REST repair.
 func (p *Pipeline) retryLen() int {
 	p.stateMu.Lock()
 	defer p.stateMu.Unlock()
@@ -336,7 +352,19 @@ func (p *Pipeline) retryLen() int {
 func (p *Pipeline) Stats() PipelineStats {
 	p.stateMu.Lock()
 	defer p.stateMu.Unlock()
-	return PipelineStats{Flushed: p.flushed.Load(), Dropped: p.dropped.Load(), Pending: len(p.buffer), Errors: p.errors.Load(), Retried: p.retried.Load(), RetryLen: p.pendingRows, Blocked: p.blockedPhase != "", BlockedPhase: p.blockedPhase, PendingDays: p.pendingCount}
+	return PipelineStats{
+		Flushed:        p.flushed.Load(),
+		Dropped:        p.dropped.Load(),
+		Pending:        len(p.buffer),
+		Errors:         p.errors.Load(),
+		Retried:        p.retried.Load(),
+		RetryLen:       p.pendingRows,
+		Blocked:        p.blockedPhase != "",
+		BlockedPhase:   p.blockedPhase,
+		PendingDays:    p.pendingCount,
+		Quarantined:    p.quarantineDays,
+		QuarantineRows: p.quarantineRows,
+	}
 }
 
 // flushLoop runs in a goroutine, accumulating entries and flushing on batchSize or timer.
@@ -419,6 +447,12 @@ type coldDayWrite struct {
 	uncertain    bool
 }
 
+// coldQuarantineDays bounds the quarantine list. A quarantined DAY is never resent: the REST
+// repair reconstructs its buckets from the hot tier. The list exists only so the loss stays
+// visible in Stats while the tier keeps working; oldest payloads are dropped past the bound so
+// a long repair window cannot grow memory without limit.
+const coldQuarantineDays = 4
+
 // appendDayWrites partitions AFTER the sweep has recombined keys. Equal row identities
 // keep admission order. Dates before the Unix epoch use UTC calendar days as well.
 func appendDayWrites(existing []*coldDayWrite, entries []candleEntry) []*coldDayWrite {
@@ -469,6 +503,7 @@ func (p *Pipeline) publishPendingWithProgress(phase string, confirmed bool) {
 	} else {
 		p.signalLocked()
 	}
+	quarantineDays, quarantineRows := p.quarantineDays, p.quarantineRows
 	p.stateMu.Unlock()
 	blocked := float64(0)
 	if phase != "" {
@@ -476,6 +511,38 @@ func (p *Pipeline) publishPendingWithProgress(phase string, confirmed bool) {
 	}
 	p.metrics.setColdPipelineBlocked(blocked)
 	p.metrics.setColdPipelinePendingRows(float64(rows))
+	// Republished on every transition, including the one that clears the phase: a quarantined
+	// DAY has left the retry path for good, so this gauge is what keeps the loss visible.
+	p.metrics.setColdPipelineQuarantined(float64(quarantineDays), float64(quarantineRows))
+}
+
+// quarantineHead removes the head DAY from the retry path and records it for visibility. A
+// quarantined DAY is NEVER resent: the REST repair owns its buckets. The flush loop is the only
+// caller, so the slice itself needs no lock; the counters Stats exposes do.
+func (p *Pipeline) quarantineHead() *coldDayWrite {
+	day := p.pendingDays[0]
+	p.pendingDays[0] = nil
+	p.pendingDays = p.pendingDays[1:]
+
+	p.stateMu.Lock()
+	p.quarantined = append(p.quarantined, day)
+	if len(p.quarantined) > coldQuarantineDays {
+		// Oldest first: the newest loss is the one an operator is most likely to reconcile.
+		p.quarantined[0] = nil
+		p.quarantined = p.quarantined[1:]
+	}
+	rows := 0
+	for _, held := range p.quarantined {
+		rows += len(held.entries)
+	}
+	p.quarantineDays = len(p.quarantined)
+	p.quarantineRows = rows
+	days, heldRows := p.quarantineDays, p.quarantineRows
+	p.stateMu.Unlock()
+	// The DAY leaves the retry path here, and cold_pipeline_blocked is about to return to 0.
+	// Publishing at the moment of the loss is what makes the loss outlive that transition.
+	p.metrics.setColdPipelineQuarantined(float64(days), float64(heldRows))
+	return day
 }
 
 // A worker turn confirms at most one DAY, including a retained predecessor.
@@ -504,8 +571,20 @@ func (p *Pipeline) flushWorkerTurn(entries []candleEntry) bool {
 	}
 	day := p.pendingDays[0]
 	if day.uncertain {
-		p.publishPending("UNCERTAIN")
-		return false
+		// An outcome-uncertain DAY can never be replayed, but it must not stop the tier behind
+		// it either: leaving it at the head froze the flush loop and every admission behind it.
+		p.quarantineHead()
+		p.publishPending("QUARANTINE")
+		logger.OrDiscard(p.log).Error("questdb pipeline: DAY quarantined; it will not be resent",
+			"day", time.UnixMilli(day.entries[0].Candle.Timestamp).UTC().Format("2006-01-02"),
+			"rows", len(day.entries),
+			"quarantined_days", p.Stats().Quarantined,
+			"remaining_days", len(p.pendingDays))
+		if len(p.pendingDays) == 0 {
+			// Quarantine is not a fence: clear the phase so the channel keeps being drained.
+			p.publishPendingWithProgress("", true)
+		}
+		return true
 	}
 	if held == nil && p.noopExpected {
 		if q, ok := p.store.(*Store); ok {
@@ -637,11 +716,21 @@ func (p *Pipeline) flushBatchesWithContext(ctx context.Context, entries []candle
 	p.pendingDays = appendDayWrites(p.pendingDays, entries)
 	// A retry in progress retains the previous error until visibility is confirmed.
 	p.publishPending(p.Stats().BlockedPhase)
+	quarantined := false
 	for len(p.pendingDays) > 0 {
 		day := p.pendingDays[0]
 		if day.uncertain {
-			p.publishPending("UNCERTAIN")
-			return
+			// Shutdown must not spend its bounded budget replaying an unknown outcome, nor
+			// let it hide the DAYs behind it: quarantine it and try the next one.
+			p.quarantineHead()
+			quarantined = true
+			logger.OrDiscard(p.log).Error("questdb pipeline: DAY quarantined; it will not be resent",
+				"day", time.UnixMilli(day.entries[0].Candle.Timestamp).UTC().Format("2006-01-02"),
+				"rows", len(day.entries),
+				"quarantined_days", p.Stats().Quarantined,
+				"remaining_days", len(p.pendingDays))
+			p.publishPending("QUARANTINE")
+			continue
 		}
 		phase, err := applyColdDay(ctx, p.store, day)
 		if err != nil {
@@ -666,6 +755,10 @@ func (p *Pipeline) flushBatchesWithContext(ctx context.Context, entries []candle
 		// Release only confirmed rows. A later failure must not replay this prefix.
 		p.pendingDays[0] = nil
 		p.pendingDays = p.pendingDays[1:]
+		p.publishPendingWithProgress("", true)
+	}
+	if quarantined {
+		// The quarantine list is not a fence; the final turn reports a clean phase.
 		p.publishPendingWithProgress("", true)
 	}
 }

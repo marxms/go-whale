@@ -3,6 +3,7 @@ package bingx
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -12,8 +13,15 @@ import (
 	"github.com/marxms/go-whale/internal/trade"
 )
 
+type bingxDeleteEvent struct {
+	Exchange   string
+	MarketType market.MarketType
+	Symbol     string
+}
+
 type bingxDropCapture struct {
-	events []trade.DropEvent
+	events    []trade.DropEvent
+	deletions []bingxDeleteEvent
 }
 
 func (d *bingxDropCapture) metrics() Metrics {
@@ -25,6 +33,13 @@ func (d *bingxDropCapture) metrics() Metrics {
 				MarketType: market.MarketType(marketType),
 				Symbol:     symbol,
 				Partition:  partition,
+			})
+		},
+		TradesDroppedClassifiedDelete: func(exchange, marketType, symbol string) {
+			d.deletions = append(d.deletions, bingxDeleteEvent{
+				Exchange:   exchange,
+				MarketType: market.MarketType(marketType),
+				Symbol:     symbol,
 			})
 		},
 	}
@@ -161,6 +176,73 @@ func TestBingXMalformedAndOverflowUseRecordDrop(t *testing.T) {
 	}
 	if malformedLines != 1 {
 		t.Fatalf("malformed log lines=%d, want 1 por local", malformedLines)
+	}
+}
+
+// O par de teardown: a série classificada nasce em recordDrop e morre em Unsubscribe.
+// O pool é o que o HybridManager chama, então é ele que precisa provar o hook — no
+// mesmo ponto em que o buffer do símbolo é limpo, com o rótulo canônico "future"
+// (config "swap") e sem tocar em outro símbolo. Três ciclos não podem duplicar a
+// limpeza nem crescer o histórico; um segundo Unsubscribe não pode entrar em pânico.
+func TestBingXPoolUnsubscribeDeletesClassifiedDropSeries(t *testing.T) {
+	capture := &bingxDropCapture{}
+	pool := newBingXPool(ClientConfig{ExchangeID: "bingx", MarketType: "swap"})
+	client := NewBingXClient(pool.config)
+	client.SetMetrics(capture.metrics())
+	client.SetPartition(0)
+	pool.connections = []*BingXClient{client}
+
+	// ETH/USDT is a live neighbour: its series must survive every teardown cycle.
+	client.subsMu.Lock()
+	client.subscriptions["ETH/USDT"] = true
+	client.tradeBuffers["ETH/USDT"] = make([]trade.Trade, 1)
+	client.subsMu.Unlock()
+	pool.symbolMap["ETH/USDT"] = 0
+	client.recordDrop(trade.DropBufferOverflow, "ETH/USDT")
+
+	for cycle := 0; cycle < 3; cycle++ {
+		symbol := fmt.Sprintf("CYCLE%d/USDT", cycle)
+		client.subsMu.Lock()
+		client.subscriptions[symbol] = true
+		client.tradeBuffers[symbol] = make([]trade.Trade, 2)
+		client.subsMu.Unlock()
+		pool.symbolMap[symbol] = 0
+		client.recordDrop(trade.DropBufferOverflow, symbol)
+
+		if err := pool.Unsubscribe(symbol); err != nil {
+			t.Fatalf("cycle %d: unsubscribe: %v", cycle, err)
+		}
+		if _, exists := pool.symbolMap[symbol]; exists {
+			t.Fatalf("cycle %d: %s still routed after unsubscribe", cycle, symbol)
+		}
+		client.subsMu.RLock()
+		_, stillSubscribed := client.subscriptions[symbol]
+		_, stillBuffered := client.tradeBuffers[symbol]
+		client.subsMu.RUnlock()
+		if stillSubscribed || stillBuffered {
+			t.Fatalf("cycle %d: %s subscription=%v buffer=%v after unsubscribe, want both gone", cycle, symbol, stillSubscribed, stillBuffered)
+		}
+
+		// Pool-level idempotency: the symbol is gone from the routing map, so a repeated
+		// teardown must be a silent no-op, not a panic and not a second delete.
+		if err := pool.Unsubscribe(symbol); err != nil {
+			t.Fatalf("cycle %d: second unsubscribe: %v", cycle, err)
+		}
+	}
+
+	if len(capture.deletions) != 3 {
+		t.Fatalf("delete hooks=%d, want exactly 3 (one per teardown cycle)", len(capture.deletions))
+	}
+	for cycle, deletion := range capture.deletions {
+		want := fmt.Sprintf("CYCLE%d/USDT", cycle)
+		if deletion.Symbol != want || deletion.Exchange != "bingx" || deletion.MarketType != market.Future {
+			t.Fatalf("delete %d = %+v, want bingx/future/%s", cycle, deletion, want)
+		}
+	}
+	for _, deletion := range capture.deletions {
+		if deletion.Symbol == "ETH/USDT" {
+			t.Fatalf("unsubscribing a cycle symbol deleted the live ETH/USDT series")
+		}
 	}
 }
 

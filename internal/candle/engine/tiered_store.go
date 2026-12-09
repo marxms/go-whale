@@ -534,6 +534,14 @@ func (ts *TieredStore) GetCandlesByScoreRange(ctx context.Context, exchange, mar
 		return hot, nil
 	}
 
+	if err := ts.awaitColdApply(ctx); err != nil {
+		logger.OrDiscard(ts.log).Warn("cold apply barrier failed; returning hot data only",
+			"exchange", exchange, "market_type", marketType, "symbol", symbol,
+			"timeframe", timeframe, "error", err)
+		ts.metrics.incColdDurableFalse(exchange, marketType)
+		return hot, nil
+	}
+
 	cold, err := ts.cold.QueryRange(ctx, exchange, marketType, symbol, timeframe, from, to, wantBuckets)
 	if err != nil {
 		logger.OrDiscard(ts.log).Warn("cold store score-range query failed; returning hot data only", "error", err)
@@ -541,6 +549,33 @@ func (ts *TieredStore) GetCandlesByScoreRange(ctx context.Context, exchange, mar
 	}
 
 	return ascendingByTimestamp(mergeCandles(hot, cold)), nil
+}
+
+// coldApplyBarrierTimeout bounds how long a read waits for the cold writer to apply what it
+// already admitted. A stalled WAL must degrade one read, not pin the caller that validates a
+// repair; the wait is best-effort and never an error path.
+const coldApplyBarrierTimeout = 2 * time.Second
+
+// awaitColdApply closes the window between "the writer admitted the bar" and "the cold tier can
+// serve it". A repair validated inside that window is judged before its row exists, so a correct
+// repair is reported missing and resent up to the retry cap, re-fetching REST each time. Waiting
+// on the target captured HERE means every write admitted before this read is applied before the
+// read. Without a barrier the tier is read as before; with one, a timeout or capture failure is
+// returned so the caller can degrade to hot-only instead of failing or blocking indefinitely.
+func (ts *TieredStore) awaitColdApply(ctx context.Context) error {
+	barrier, ok := ts.cold.(candle.ColdStoreApplyBarrier)
+	if !ok {
+		return nil
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, coldApplyBarrierTimeout)
+	defer cancel()
+
+	target, err := barrier.CaptureApplyTarget(waitCtx)
+	if err != nil {
+		return err
+	}
+	return barrier.WaitApplied(waitCtx, target)
 }
 
 // coldScoreWindow turns a score range into the bounds and row budget of the cold read that
