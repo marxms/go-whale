@@ -251,6 +251,17 @@ func (m *Manager) EnqueueTargetedBucket(exchangeID, marketType, symbol, timefram
 	m.targetedSeen[seenKey] = bucketOpenTime
 	m.targetedMu.Unlock()
 	at := time.UnixMilli(bucketOpenTime)
+	// A bucket that closed long ago is already settled; the settle grace exists for the one
+	// that JUST closed. Applying it to every historical repair turned 1300 exact buckets into
+	// 30+ minutes of worker sleep. The age is measured from the CLOSE, not the open.
+	delay := TargetedSettleDelay
+	if tfMs, ok := candle.ParseTimeframeMs(timeframe); ok {
+		// "Just closed" means the close is at most one bucket old: the newest closed bucket is
+		// always within the current interval of its close, whatever the wall-clock phase.
+		if closedAt := at.Add(time.Duration(tfMs) * time.Millisecond); time.Since(closedAt) > time.Duration(tfMs)*time.Millisecond+2*TargetedSettleDelay {
+			delay = 0
+		}
+	}
 	job := RecoveryJob{
 		ExchangeID:     exchangeID,
 		MarketType:     marketType,
@@ -260,7 +271,7 @@ func (m *Manager) EnqueueTargetedBucket(exchangeID, marketType, symbol, timefram
 		// Not DefaultMinDelay: a just-closed kline settles for up to ~5s, and fetching earlier
 		// installed a value shorter than the live reconstruction. Must stay at or above
 		// candle.KlineSettleGraceMs, or the authority guard rejects every record.
-		Delay:             TargetedSettleDelay,
+		Delay:             delay,
 		TargetedTimeframe: timeframe,
 		TargetedBucket:    bucketOpenTime,
 	}

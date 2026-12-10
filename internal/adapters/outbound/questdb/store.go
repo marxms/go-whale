@@ -994,6 +994,63 @@ func (q *Store) ScanScopeCompleteness(ctx context.Context, exchange, marketType,
 	return out, nil
 }
 
+// ScanGapBuckets names EVERY closed bucket the durable tier is missing for the active
+// symbols in [from, now]. ONE window-function query returns the interior intervals and the
+// tail of every symbol; the recovery repairs those exact buckets instead of re-fetching a
+// whole window per symbol, which flooded the cold pipeline and left the visible gap waiting
+// behind thousands of re-admissions.
+func (q *Store) ScanGapBuckets(ctx context.Context, exchange, marketType, timeframe string, from time.Time, activeSymbols map[string]struct{}) ([]candle.GapBucket, error) {
+	tfMs, ok := candle.ParseTimeframeMs(timeframe)
+	if !ok || tfMs <= 0 {
+		return nil, fmt.Errorf("unrecognized timeframe %q", timeframe)
+	}
+	nowMs := time.Now().UnixMilli()
+	lastClosedMs := nowMs - nowMs%tfMs - tfMs
+	tfMicros := tfMs * 1000
+	// `lead` over the cast is the only shape QuestDB accepts: the window function needs a
+	// numeric argument, and the cast yields microseconds. The tail rides in the same result
+	// as the one-bucket interval [MAX, lastClosed+tf) so both need the same expansion.
+	query := `select symbol, gap_from, next_ts from (` +
+		`select symbol, cast(timestamp as long) as gap_from, ` +
+		`lead(cast(timestamp as long), 1) over (partition by symbol order by timestamp) as next_ts ` +
+		`from ` + q.tableName + ` where exchange=$1 and market_type=$2 and timeframe=$3 and timestamp >= $4` +
+		`) where next_ts - gap_from > $5 ` +
+		`union all ` +
+		`select symbol, cast(max(timestamp) as long) as gap_from, $6 as next_ts ` +
+		`from ` + q.tableName + ` where exchange=$1 and market_type=$2 and timeframe=$3 and timestamp >= $4 ` +
+		`group by symbol`
+	rows, err := q.pgPool.Query(ctx, query, exchange, marketType, timeframe, from, tfMicros, (lastClosedMs+tfMs)*1000)
+	if err != nil {
+		q.errCount.Add(1)
+		return nil, fmt.Errorf("questdb gap bucket scan: %w", err)
+	}
+	defer rows.Close()
+
+	const maxScanGapBuckets = 4096
+	out := make([]candle.GapBucket, 0, 256)
+	for rows.Next() {
+		var sym string
+		var gapFrom, nextTs int64
+		if err := rows.Scan(&sym, &gapFrom, &nextTs); err != nil {
+			return nil, fmt.Errorf("questdb gap bucket scan row: %w", err)
+		}
+		if activeSymbols != nil {
+			if _, ok := activeSymbols[sym]; !ok {
+				continue
+			}
+		}
+		for t := gapFrom/1000 + tfMs; t < nextTs/1000 && len(out) < maxScanGapBuckets; t += tfMs {
+			out = append(out, candle.GapBucket{Symbol: sym, Timestamp: t})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("questdb gap bucket rows: %w", err)
+	}
+	// Newest first: a bounded repair pass must close the visible edge before old history.
+	sort.Slice(out, func(i, j int) bool { return out[i].Timestamp > out[j].Timestamp })
+	return out, nil
+}
+
 // symbolMissingBuckets counts the buckets a series should have and does not. Interior gaps are
 // measured over the symbol's own MIN..MAX; the TAIL is measured from MAX to the last closed
 // bucket, so a stopped writer cannot look complete. tailExpected is false for a symbol that is

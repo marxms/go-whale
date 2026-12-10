@@ -65,6 +65,18 @@ type gapEnqueuer interface {
 	EnqueueBatch(exchangeID, marketType string, symbols []string, disconnectTime, reconnectTime time.Time)
 }
 
+// gapBucketScanner names the EXACT missing buckets. The cold adapter implements it; the
+// monitor prefers it over the window batch, because re-fetching a whole window per symbol
+// is what flooded the cold pipeline.
+type gapBucketScanner interface {
+	ScanGapBuckets(ctx context.Context, exchange, marketType, timeframe string, from time.Time, activeSymbols map[string]struct{}) ([]candle.GapBucket, error)
+}
+
+// targetedGapEnqueuer repairs one closed bucket. *recovery.Manager implements it.
+type targetedGapEnqueuer interface {
+	EnqueueTargetedBucket(exchangeID, marketType, symbol, timeframe string, bucketOpenTime int64)
+}
+
 // SetGapEnqueuer injects the backfill seam. The composition root calls it before Start.
 func (m *ColdCompletenessMonitor) SetGapEnqueuer(g gapEnqueuer) { m.gap = g }
 
@@ -179,9 +191,43 @@ func (m *ColdCompletenessMonitor) scanOnce(ctx context.Context) error {
 					"lookback", candle.CompletenessLookback)
 			}
 		}
-		m.enqueueGapBackfill(scope, scopeMissing, gapSymbols)
+		if scopeMissing > 0 && len(gapSymbols) > 0 && !m.enqueueExactGaps(ctx, scope, activeByScope[scope]) {
+			m.enqueueGapBackfill(scope, scopeMissing, gapSymbols)
+		}
 	}
 	return nil
+}
+
+// enqueueExactGaps repairs the measured buckets one by one. It reports false when the
+// capability is absent or the scan failed, so the caller falls back to the window batch.
+func (m *ColdCompletenessMonitor) enqueueExactGaps(ctx context.Context, scope [2]string, active map[string]struct{}) bool {
+	scanner, ok := m.cold.(gapBucketScanner)
+	if !ok {
+		return false
+	}
+	enq, ok := m.gap.(targetedGapEnqueuer)
+	if !ok {
+		return false
+	}
+	total := 0
+	for _, tf := range m.tfReg.All() {
+		from := m.now().Add(-candle.CompletenessLookbackFor(tf))
+		buckets, err := scanner.ScanGapBuckets(ctx, scope[0], scope[1], tf, from, active)
+		if err != nil {
+			logger.OrDiscard(m.log).Warn("cold completeness: exact gap scan failed; falling back to the window batch",
+				"exchange", scope[0], "market_type", scope[1], "timeframe", tf, "error", err)
+			return false
+		}
+		for _, b := range buckets {
+			enq.EnqueueTargetedBucket(scope[0], scope[1], b.Symbol, tf, b.Timestamp)
+		}
+		total += len(buckets)
+	}
+	if total > 0 {
+		logger.OrDiscard(m.log).Info("cold completeness: exact gap buckets enqueued",
+			"exchange", scope[0], "market_type", scope[1], "buckets", total)
+	}
+	return true
 }
 
 // enqueueGapBackfill closes the loop the staleness backstop cannot: a symbol with a
