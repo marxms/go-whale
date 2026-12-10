@@ -27,7 +27,7 @@ const (
 	// that does not fit the 30s fetch budget, and sharing one deadline made every deep
 	// repair abort after admitting the first candles. The write gets its own, longer budget;
 	// the pipeline still fails fast on its own no-progress guard when the store is dead.
-	DefaultWriteTimeout = 5 * time.Minute
+	DefaultWriteTimeout = 15 * time.Minute
 	DefaultMinDelay     = 2 * time.Second
 	// TargetedSettleDelay is the wait before fetching a bucket that has just closed, so the
 	// exchange's kline has settled before we adopt it as authoritative.
@@ -615,6 +615,12 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 		}
 		if targeted {
 			req.UntilMs = gapStart
+		} else if job.window.startMs > 0 {
+			// A completeness batch names the exact gap window. Without an upper bound the
+			// filler also re-reads everything from the gap to NOW; the write then spends its
+			// budget re-admitting bars the cold tier already has and never reaches the old
+			// edge of a multi-day block.
+			req.UntilMs = job.ReconnectTime.UnixMilli()
 		}
 
 		// Select the filler per exchange (ExtendedKlines for Binance, Basic for others).
