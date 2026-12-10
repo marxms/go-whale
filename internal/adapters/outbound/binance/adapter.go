@@ -519,7 +519,7 @@ func (c *SDKClient) scheduleResubscribeVerification(connCtx context.Context, sym
 			}
 			resent := 0
 			for _, symbol := range silent {
-				if err := c.Subscribe(connCtx, symbol); err != nil {
+				if err := c.resubscribeSilent(connCtx, symbol); err != nil {
 					break
 				}
 				resent++
@@ -715,6 +715,23 @@ func (c *SDKClient) Subscribe(ctx context.Context, symbol string) error {
 
 	logger.OrDiscard(c.log).Info("subscribed via sdk", "symbol", symbol, "stream", "@aggTrade")
 	return nil
+}
+
+// resubscribeSilent forces a FRESH stream for a symbol that stayed silent after a
+// resubscribe. A bare SUBSCRIBE can be ignored when the connection's session already holds
+// the stream; UNSUBSCRIBE first drops both the handler and the server-side stream, then
+// Subscribe re-establishes it. The window without a handler is milliseconds; the
+// alternative is the cold head growing a live lag forever (measured: 1000SATS).
+func (c *SDKClient) resubscribeSilent(ctx context.Context, symbol string) error {
+	c.connectMu.Lock()
+	conn := c.wsConn
+	c.connectMu.Unlock()
+	if conn != nil {
+		if err := conn.Unsubscribe(ctx, streamName(symbol)); err != nil {
+			return fmt.Errorf("unsubscribe silent %s: %w", symbol, err)
+		}
+	}
+	return c.Subscribe(ctx, symbol)
 }
 
 // tradeCallback returns the per-symbol message handler. Shared by Subscribe
