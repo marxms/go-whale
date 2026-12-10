@@ -397,33 +397,60 @@ func (m *Manager) ForceBackfill(req BackfillRequest) BackfillResponse {
 // worker processes recovery jobs from the queue.
 func (m *Manager) worker(ctx context.Context, id int) {
 	defer m.wg.Done()
+	// PRIORITY IS BOUNDED, NOT ABSOLUTE. Checking the priority channel before the bulk one
+	// used to starve the bulk queue whenever targeted repairs outnumbered workers: with
+	// thousands of exact buckets queued every scan, the window batches for large holes
+	// (a cut seed) never ran, so those symbols stayed frozen while the counter kept moving.
+	// One bulk job every priorityBurst keeps the settle priority without starving the rest.
+	const priorityBurst = 16
+	streak := 0
 	for {
-		select {
-		case <-ctx.Done():
-			return
-		// Priority is checked on its own first: a plain select picks uniformly among ready
-		// cases, dissolving the priority into a coin flip.
-		case job, ok := <-m.queue.ReadPriority():
-			if !ok {
-				return
-			}
-			m.safeProcess(ctx, id, job)
-		default:
+		if streak < priorityBurst {
 			select {
 			case <-ctx.Done():
 				return
+			// Priority is checked first: a plain select picks uniformly among ready
+			// cases, dissolving the priority into a coin flip.
 			case job, ok := <-m.queue.ReadPriority():
 				if !ok {
 					return
 				}
 				m.safeProcess(ctx, id, job)
+				streak++
+				continue
+			default:
+			}
+		}
+		// The burst is spent: take one bulk job if there is one, then resume priority.
+		if streak >= priorityBurst {
+			select {
 			case job, ok := <-m.queue.Read():
 				if !ok {
 					return
 				}
 				m.safeProcess(ctx, id, job)
 				m.queue.Promote(DefaultPromoteBatch)
+				streak = 0
+				continue
+			default:
 			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case job, ok := <-m.queue.ReadPriority():
+			if !ok {
+				return
+			}
+			m.safeProcess(ctx, id, job)
+			streak++
+		case job, ok := <-m.queue.Read():
+			if !ok {
+				return
+			}
+			m.safeProcess(ctx, id, job)
+			m.queue.Promote(DefaultPromoteBatch)
+			streak = 0
 		}
 	}
 }
