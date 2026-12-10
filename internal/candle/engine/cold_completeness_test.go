@@ -137,3 +137,88 @@ func TestColdCompletenessMonitor_PassesOnlyTheScopesActiveSymbols(t *testing.T) 
 		}
 	}
 }
+
+type fakeGapEnqueuer struct {
+	calls []gapEnqueueCall
+}
+
+type gapEnqueueCall struct {
+	exchange, marketType string
+	symbols              []string
+	from, to             time.Time
+}
+
+func (f *fakeGapEnqueuer) EnqueueBatch(exchange, marketType string, symbols []string, from, to time.Time) {
+	f.calls = append(f.calls, gapEnqueueCall{
+		exchange: exchange, marketType: marketType,
+		symbols: append([]string(nil), symbols...), from: from, to: to,
+	})
+}
+
+// TestColdCompletenessEnqueuesBackfillOnInteriorGap is the "never again" half: a
+// current head with a hole in the history is fresh by the latest timestamp, so the
+// staleness backstop never sees it. The completeness scan does, and must turn it
+// into a bounded backfill with a cooldown.
+func TestColdCompletenessEnqueuesBackfillOnInteriorGap(t *testing.T) {
+	tfReg := candle.NewTimeframeRegistry([]string{"1h"})
+	lister := &fakeLister{symbols: []redisstore.SymbolInfo{
+		{Exchange: "binance", MarketType: "future", Symbol: "BTC/USDT"},
+		{Exchange: "binance", MarketType: "future", Symbol: "ETH/USDT"},
+	}}
+	scanner := &fakeScanner{missing: 5, gaps: 1, present: 2}
+	m := NewColdCompletenessMonitor(scanner, lister, tfReg, time.Minute)
+	enq := &fakeGapEnqueuer{}
+	m.SetGapEnqueuer(enq)
+	fixed := time.Date(2026, 12, 10, 4, 0, 0, 0, time.UTC)
+	m.now = func() time.Time { return fixed }
+
+	if err := m.scanOnce(context.Background()); err != nil {
+		t.Fatalf("scanOnce: %v", err)
+	}
+	if len(enq.calls) != 1 {
+		t.Fatalf("enqueues=%d want 1", len(enq.calls))
+	}
+	call := enq.calls[0]
+	if call.exchange != "binance" || call.marketType != "future" {
+		t.Fatalf("scope=%s:%s want binance:future", call.exchange, call.marketType)
+	}
+	if len(call.symbols) != 2 {
+		t.Fatalf("symbols=%v want the two active symbols", call.symbols)
+	}
+	if want := fixed.Add(-ColdGapEnqueueWindow); !call.from.Equal(want) || !call.to.Equal(fixed) {
+		t.Fatalf("window=[%s,%s] want [%s,%s]", call.from, call.to, want, fixed)
+	}
+
+	// Within the cooldown the same persistent gap must not re-enqueue the scope.
+	if err := m.scanOnce(context.Background()); err != nil {
+		t.Fatalf("scanOnce: %v", err)
+	}
+	if len(enq.calls) != 1 {
+		t.Fatalf("cooldown enqueued again: %d", len(enq.calls))
+	}
+
+	fixed = fixed.Add(ColdGapEnqueueCooldown)
+	m.now = func() time.Time { return fixed }
+	if err := m.scanOnce(context.Background()); err != nil {
+		t.Fatalf("scanOnce: %v", err)
+	}
+	if len(enq.calls) != 2 {
+		t.Fatalf("after cooldown enqueues=%d want 2", len(enq.calls))
+	}
+}
+
+// TestColdCompletenessDoesNotEnqueueWithoutGap keeps the trigger honest: a complete
+// scope must never spend REST budget.
+func TestColdCompletenessDoesNotEnqueueWithoutGap(t *testing.T) {
+	tfReg := candle.NewTimeframeRegistry([]string{"1h"})
+	lister := &fakeLister{symbols: []redisstore.SymbolInfo{{Exchange: "binance", MarketType: "future", Symbol: "BTC/USDT"}}}
+	m := NewColdCompletenessMonitor(&fakeScanner{missing: 0, present: 1}, lister, tfReg, time.Minute)
+	enq := &fakeGapEnqueuer{}
+	m.SetGapEnqueuer(enq)
+	if err := m.scanOnce(context.Background()); err != nil {
+		t.Fatalf("scanOnce: %v", err)
+	}
+	if len(enq.calls) != 0 {
+		t.Fatalf("a complete scope enqueued %d backfill(s)", len(enq.calls))
+	}
+}

@@ -41,7 +41,32 @@ type ColdCompletenessMonitor struct {
 	metrics  Metrics
 	log      *slog.Logger
 	wg       sync.WaitGroup
+
+	// gap turns a detected interior gap into a backfill. The staleness backstop
+	// cannot see it: a symbol whose head is current but whose history has a hole
+	// is "fresh" by the latest timestamp. Without this, a long outage leaves an
+	// interior gap that waits for a human.
+	gap            gapEnqueuer
+	lastGapEnqueue map[[2]string]time.Time
+	now            func() time.Time
 }
+
+// ColdGapEnqueueWindow bounds the backfill a detected interior gap triggers. It covers
+// the windows the chart and the analyzer serve, not the whole retention.
+const ColdGapEnqueueWindow = 7 * 24 * time.Hour
+
+// ColdGapEnqueueCooldown keeps one persistent gap from re-enqueuing the scope on every
+// scan while the repair is still running.
+const ColdGapEnqueueCooldown = 30 * time.Minute
+
+// gapEnqueuer is the recovery seam the monitor needs. It is declared here, not imported
+// from recovery, so the engine does not depend on the recovery package.
+type gapEnqueuer interface {
+	EnqueueBatch(exchangeID, marketType string, symbols []string, disconnectTime, reconnectTime time.Time)
+}
+
+// SetGapEnqueuer injects the backfill seam. The composition root calls it before Start.
+func (m *ColdCompletenessMonitor) SetGapEnqueuer(g gapEnqueuer) { m.gap = g }
 
 // SetMetrics injects the observability port. The composition root calls it before Start.
 func (m *ColdCompletenessMonitor) SetMetrics(metrics Metrics) { m.metrics = metrics }
@@ -51,7 +76,10 @@ func NewColdCompletenessMonitor(cold coldGapScanner, lister activeSymbolLister, 
 	if interval <= 0 {
 		interval = 5 * time.Minute
 	}
-	return &ColdCompletenessMonitor{cold: cold, lister: lister, tfReg: tfReg, interval: interval, log: logger.OrDiscard(logs...)}
+	return &ColdCompletenessMonitor{
+		cold: cold, lister: lister, tfReg: tfReg, interval: interval,
+		log: logger.OrDiscard(logs...), lastGapEnqueue: make(map[[2]string]time.Time), now: time.Now,
+	}
 }
 
 // Start runs the periodic completeness scan in a goroutine until ctx is canceled.
@@ -110,6 +138,7 @@ func (m *ColdCompletenessMonitor) scanOnce(ctx context.Context) error {
 	}
 
 	for scope, expected := range scopeSymbols {
+		var scopeMissing int64
 		for _, tf := range m.tfReg.All() {
 			res, err := m.cold.ScanScopeCompleteness(ctx, scope[0], scope[1], tf, activeByScope[scope])
 			if err != nil {
@@ -117,6 +146,7 @@ func (m *ColdCompletenessMonitor) scanOnce(ctx context.Context) error {
 					"exchange", scope[0], "market_type", scope[1], "timeframe", tf, "error", err)
 				continue
 			}
+			scopeMissing += res.MissingBuckets
 			m.metrics.setColdMissingBuckets(scope[0], scope[1], tf, float64(res.MissingBuckets))
 			m.metrics.setColdSymbolsWithGaps(scope[0], scope[1], tf, float64(res.SymbolsWithGaps))
 
@@ -144,6 +174,34 @@ func (m *ColdCompletenessMonitor) scanOnce(ctx context.Context) error {
 					"lookback", candle.CompletenessLookback)
 			}
 		}
+		m.enqueueGapBackfill(scope, scopeMissing, activeByScope[scope])
 	}
 	return nil
+}
+
+// enqueueGapBackfill closes the loop the staleness backstop cannot: a symbol with a
+// current head and a hole in its history is fresh by the latest timestamp, so the
+// periodic pass never enqueues it. The completeness scan is the only signal that sees
+// the interior hole; it becomes a bounded backfill here, with a cooldown so one
+// persistent gap does not re-enqueue the scope on every scan while the repair runs.
+func (m *ColdCompletenessMonitor) enqueueGapBackfill(scope [2]string, missing int64, active map[string]struct{}) {
+	if missing <= 0 || m.gap == nil || len(active) == 0 {
+		return
+	}
+	now := m.now()
+	if last, ok := m.lastGapEnqueue[scope]; ok && now.Sub(last) < ColdGapEnqueueCooldown {
+		return
+	}
+	symbols := make([]string, 0, len(active))
+	for symbol := range active {
+		symbols = append(symbols, symbol)
+	}
+	m.lastGapEnqueue[scope] = now
+	m.gap.EnqueueBatch(scope[0], scope[1], symbols, now.Add(-ColdGapEnqueueWindow), now)
+	logger.OrDiscard(m.log).Info("cold completeness: interior gap enqueued for backfill",
+		"exchange", scope[0],
+		"market_type", scope[1],
+		"symbols", len(symbols),
+		"missing_buckets", missing,
+		"window", ColdGapEnqueueWindow)
 }

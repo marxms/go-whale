@@ -19,6 +19,11 @@ func (a *App) buildRecovery(cfg config.Config, tfReg *candle.TimeframeRegistry) 
 	if cfg.CandleEngine.Enabled {
 		a.gapRecovery = recovery.NewManager(recovery.DefaultStorageWriter{Store: a.store}, recovery.DefaultWorkers, tfReg, a.log)
 		a.gapRecovery.SetMetrics(a.recoveryMetrics)
+		// A completeness gap is invisible to the staleness backstop: a current head hides
+		// a hole in the history. The monitor turns that gap into a bounded backfill.
+		if a.coldCompleteness != nil {
+			a.coldCompleteness.SetGapEnqueuer(a.gapRecovery)
+		}
 		// The history adapter is injected here: recovery only knows the HistorySource
 		// port, so the venue adapter import stays in the composition root.
 		a.gapRecovery.SetClientPool(recovery.NewLazyClientPool(func(exchangeID string, marketType market.MarketType) (recovery.HistorySource, error) {
