@@ -456,6 +456,7 @@ type coinalyzeAdmissionUnit struct {
 	interval  string
 	from      time.Time
 	symbols   []string
+	seeding   bool
 }
 
 // coinalyzeAdmissionInterval is the spacing between batches entering a cycle: what remains
@@ -501,7 +502,18 @@ func reportCoinalyzePace(log *slog.Logger, batches int, cycle, admission time.Du
 // pace needs the batch count before the first one. It drops unsupported timeframes, separates
 // the window groups and slices each into batches in emission order.
 func (p *CoinalyzePoller) planCycle(to time.Time, semear, cauda []string) []coinalyzeAdmissionUnit {
-	var plan []coinalyzeAdmissionUnit
+	var plan, front []coinalyzeAdmissionUnit
+	// THE FINEST TAIL GOES FIRST. The cycle is ~182 batches at the provider's floor, so the
+	// LAST timeframe's tail is written hours after the cycle starts. With 5m last (the
+	// coarsest-first seed order), the durable 5m derivatives sat hours behind and the
+	// freshness guard reported it (measured: 353 minutes). The tail of the finest frame is
+	// the one that must be current; the 1d seed follows it, still early in the cycle.
+	finest := ""
+	for _, timeframe := range p.timeframes {
+		if tfMs, ok := candle.ParseTimeframeMs(timeframe); ok && (finest == "" || tfMs < finestMs(finest)) {
+			finest = timeframe
+		}
+	}
 
 	for _, timeframe := range p.timeframes {
 		interval, err := CoinalyzeInterval(timeframe)
@@ -528,16 +540,30 @@ func (p *CoinalyzePoller) planCycle(to time.Time, semear, cauda []string) []coin
 					"from", from.Format("2006-01-02"))
 			}
 			for _, batch := range coinalyze.CoinalyzeSymbolBatches(grupo.ids) {
-				plan = append(plan, coinalyzeAdmissionUnit{
+				unit := coinalyzeAdmissionUnit{
 					timeframe: timeframe,
 					interval:  interval,
 					from:      from,
 					symbols:   batch,
-				})
+					seeding:   grupo.seeding,
+				}
+				if len(p.timeframes) > 1 && !grupo.seeding && timeframe == finest {
+					front = append(front, unit)
+				} else {
+					plan = append(plan, unit)
+				}
 			}
 		}
 	}
-	return plan
+	return append(front, plan...)
+}
+
+// finestMs is the bucket size of a timeframe, 0 when unparseable.
+func finestMs(timeframe string) int64 {
+	if ms, ok := candle.ParseTimeframeMs(timeframe); ok {
+		return ms
+	}
+	return 0
 }
 
 // pacer assembles one cycle's admission source.

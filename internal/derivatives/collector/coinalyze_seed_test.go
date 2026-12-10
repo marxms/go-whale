@@ -454,3 +454,21 @@ func TestSeed_ASymbolRefusedNowAndListedLaterIsStillSeeded(t *testing.T) {
 		t.Errorf("cycle 3's tail covered %q; it belongs to whoever was already seeded", got)
 	}
 }
+
+// TestPlanCycle_FinestTailFirst pins the multi-timeframe order: the 5m tail is the frame that
+// must be current, and with the coarsest-first seed order it was the LAST group of a ~4.5h
+// cycle — the durable 5m derivatives measured 353 minutes behind. The finest tail leads; the
+// 1d seed follows immediately.
+func TestPlanCycle_FinestTailFirst(t *testing.T) {
+	poller, _, _, _, _ := newCoinalyzeHarness(t, []string{"1d", "4h", "5m"}, nil)
+	plan := poller.planCycle(time.Now(), []string{"BTCUSDT_PERP.A"}, []string{"BTCUSDT_PERP.A"})
+	if len(plan) < 2 {
+		t.Fatalf("plan has %d units", len(plan))
+	}
+	if plan[0].timeframe != "5m" || plan[0].seeding {
+		t.Fatalf("first unit = %s seeding=%v, want the 5m tail", plan[0].timeframe, plan[0].seeding)
+	}
+	if plan[1].timeframe != "1d" || !plan[1].seeding {
+		t.Fatalf("second unit = %s seeding=%v, want the 1d seed", plan[1].timeframe, plan[1].seeding)
+	}
+}
