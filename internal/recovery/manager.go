@@ -27,7 +27,7 @@ const (
 	// that does not fit the 30s fetch budget, and sharing one deadline made every deep
 	// repair abort after admitting the first candles. The write gets its own, longer budget;
 	// the pipeline still fails fast on its own no-progress guard when the store is dead.
-	DefaultWriteTimeout = 2 * time.Minute
+	DefaultWriteTimeout = 5 * time.Minute
 	DefaultMinDelay     = 2 * time.Second
 	// TargetedSettleDelay is the wait before fetching a bucket that has just closed, so the
 	// exchange's kline has settled before we adopt it as authoritative.
@@ -474,11 +474,6 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 	parentCtx := ctx
 	ctx, cancel := context.WithTimeout(ctx, DefaultFetchTimeout)
 	defer cancel()
-	// The cold admission runs on its own deadline: a deep window's fetch can finish inside
-	// 30s while the enqueue of thousands of buckets cannot. Sharing the fetch deadline made
-	// the repair abort mid-write and the gap re-appear on the next scan.
-	writeCtx, writeCancel := context.WithTimeout(parentCtx, DefaultWriteTimeout)
-	defer writeCancel()
 
 	internalSymbol := market.NormalizeSymbol(job.Symbol)
 	mt, err := market.FromConfig(job.MarketType)
@@ -700,6 +695,10 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 			historicalCandles[i].FetchedAt = fetchedAt
 			historicalCandles[i].RequestedAt = requestedAt
 		}
+		// One cold-admission budget PER TIMEFRAME. A deep 5m window (~2000 buckets) can
+		// legitimately spend minutes in the pipeline; a shared budget left 15m/1h/1d with an
+		// expired context and every one of them failed after the first write.
+		writeCtx, writeCancel := context.WithTimeout(parentCtx, DefaultWriteTimeout)
 		if len(historicalCandles) > 0 {
 			if err := m.writer.SeedCandlesBatch(writeCtx, job.ExchangeID, internalMarketType, internalSymbol, tf, historicalCandles); err != nil {
 				errorCount++
@@ -823,6 +822,7 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 		if seeded {
 			successCount++
 		}
+		writeCancel()
 	}
 
 	// A cycle that wrote nothing is not a success, and it is not retried either: scheduling a
