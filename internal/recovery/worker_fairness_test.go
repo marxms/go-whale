@@ -68,3 +68,26 @@ func TestWorkerDoesNotStarveBulkUnderPriorityFlood(t *testing.T) {
 	}
 	t.Fatalf("bulk job never ran while %d targeted jobs were queued — priority starved it", m.queue.Len())
 }
+
+// A bounded window goes on the PRIORITY lane with no start delay: it is rare, it is measured,
+// and the bulk FIFO is continuously fed by reconnect sweeps that otherwise keep it at the tail
+// (measured: SNX 227 frozen for 30+ minutes while the queue churned).
+func TestEnqueueBoundedBatch_UsesPriorityWithoutDelay(t *testing.T) {
+	m := &Manager{queue: NewCoalescingQueue(16, 16)}
+	now := time.Now()
+	m.EnqueueBoundedBatch("binance", "future", []string{"SNX/USDT"}, now.Add(-19*time.Hour), now)
+
+	select {
+	case job := <-m.queue.ReadPriority():
+		if !job.BoundedWindow || job.Delay != 0 || job.Symbol != "SNX/USDT" {
+			t.Fatalf("bounded job = %+v, want BoundedWindow, delay 0 and SNX/USDT", job)
+		}
+	default:
+		t.Fatal("no job on the priority lane; the bounded window went to the bulk FIFO")
+	}
+	select {
+	case job := <-m.queue.Read():
+		t.Fatalf("bounded job leaked to the bulk channel: %+v", job)
+	default:
+	}
+}

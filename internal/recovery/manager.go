@@ -352,7 +352,19 @@ func (m *Manager) enqueueBatch(exchangeID, marketType string, symbols []string, 
 			BoundedWindow:  bounded,
 			window:         recoveryWindow{startMs: disconnectTime.UnixMilli(), gapDuration: gapDuration},
 		}
-		switch m.queue.Enqueue(job) {
+		var res EnqueueResult
+		if bounded {
+			// A measured window is rare and important; the reconnect sweep feeds the bulk
+			// FIFO continuously and kept the large-hole batches at the tail forever
+			// (measured: SNX 227 unchanged for 30+ minutes while the queue churned 5m
+			// reconnects). It goes on the priority lane, and its buckets are old, so it
+			// needs no settle sleep — the delay only starves the worker.
+			job.Delay = 0
+			res = m.queue.EnqueuePriority(job)
+		} else {
+			res = m.queue.Enqueue(job)
+		}
+		switch res {
 		case enqueueResultQueued:
 			enqueued++
 			m.enqueued.Add(1)
