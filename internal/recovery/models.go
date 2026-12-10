@@ -45,6 +45,13 @@ type RecoveryJob struct {
 	// Intent that changes which code path runs has to be stated, not deduced from a coincidence
 	// of timestamps that a different caller can reproduce by accident.
 	TargetedBucket int64
+
+	// BoundedWindow makes the fetch END at ReconnectTime instead of running to NOW. It is the
+	// completeness repair's intent: the gap window is named by measurement, and re-reading the
+	// present tail on every retry is what kept a multi-day block from ever being reached.
+	// Explicit for the same reason as TargetedBucket: an ordinary reconnect also carries a
+	// window, and inferring "bounded" from it changed the ForceBackfill path silently.
+	BoundedWindow bool
 }
 
 // BackfillRetryJob represents a deferred retry entry.
@@ -71,6 +78,7 @@ type BackfillRetryJob struct {
 	// twelve.
 	TargetedTimeframe string
 	TargetedBucket    int64
+	BoundedWindow     bool
 }
 
 // recoveryWindow preserves an admitted lower bound without making it targeted.

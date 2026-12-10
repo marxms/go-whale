@@ -136,6 +136,7 @@ func (m *Manager) reenqueueRetryJob(rj BackfillRetryJob) {
 		job.DisconnectTime = time.UnixMilli(job.window.startMs)
 		job.ReconnectTime = job.DisconnectTime.Add(job.window.gapDuration)
 	}
+	job.BoundedWindow = rj.BoundedWindow
 	// A targeted repair stays targeted across the retry: the generic rebuild sets both times
 	// to now, making the materiality gate skip every timeframe and the attempts no-ops.
 	if rj.TargetedBucket > 0 && rj.TargetedTimeframe != "" {
@@ -295,6 +296,18 @@ func (m *Manager) EnqueueTargetedBucket(exchangeID, marketType, symbol, timefram
 
 // EnqueueBatch admits a recovery window for all supplied symbols of an exchange.
 func (m *Manager) EnqueueBatch(exchangeID, marketType string, symbols []string, disconnectTime, reconnectTime time.Time) {
+	m.enqueueBatch(exchangeID, marketType, symbols, disconnectTime, reconnectTime, false)
+}
+
+// EnqueueBoundedBatch admits a window whose END is named by measurement. The fetch stops at
+// reconnectTime instead of running to now; this is the completeness repair's path, where the
+// gap is known and re-reading the present tail on every attempt is what kept a multi-day block
+// from ever being reached.
+func (m *Manager) EnqueueBoundedBatch(exchangeID, marketType string, symbols []string, disconnectTime, reconnectTime time.Time) {
+	m.enqueueBatch(exchangeID, marketType, symbols, disconnectTime, reconnectTime, true)
+}
+
+func (m *Manager) enqueueBatch(exchangeID, marketType string, symbols []string, disconnectTime, reconnectTime time.Time, bounded bool) {
 	if len(symbols) == 0 {
 		return
 	}
@@ -323,6 +336,7 @@ func (m *Manager) EnqueueBatch(exchangeID, marketType string, symbols []string, 
 			DisconnectTime: disconnectTime,
 			ReconnectTime:  reconnectTime,
 			Delay:          delay,
+			BoundedWindow:  bounded,
 			window:         recoveryWindow{startMs: disconnectTime.UnixMilli(), gapDuration: gapDuration},
 		}
 		switch m.queue.Enqueue(job) {
@@ -478,6 +492,7 @@ func (m *Manager) scheduleRetry(job RecoveryJob, tf string, sinceMs int64, fetch
 		Timeframe: tf, SinceMs: sinceMs, FetchLimit: fetchLimit,
 		Attempt: job.RetryAttempt, window: job.window,
 		TargetedTimeframe: job.TargetedTimeframe, TargetedBucket: job.TargetedBucket,
+		BoundedWindow: job.BoundedWindow,
 	})
 }
 
@@ -615,7 +630,7 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 		}
 		if targeted {
 			req.UntilMs = gapStart
-		} else if job.window.startMs > 0 {
+		} else if job.BoundedWindow {
 			// A completeness batch names the exact gap window. Without an upper bound the
 			// filler also re-reads everything from the gap to NOW; the write then spends its
 			// budget re-admitting bars the cold tier already has and never reaches the old

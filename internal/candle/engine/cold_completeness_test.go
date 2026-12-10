@@ -141,7 +141,8 @@ func TestColdCompletenessMonitor_PassesOnlyTheScopesActiveSymbols(t *testing.T) 
 }
 
 type fakeGapEnqueuer struct {
-	calls []gapEnqueueCall
+	calls   []gapEnqueueCall
+	bounded []gapEnqueueCall
 }
 
 type gapEnqueueCall struct {
@@ -152,6 +153,13 @@ type gapEnqueueCall struct {
 
 func (f *fakeGapEnqueuer) EnqueueBatch(exchange, marketType string, symbols []string, from, to time.Time) {
 	f.calls = append(f.calls, gapEnqueueCall{
+		exchange: exchange, marketType: marketType,
+		symbols: append([]string(nil), symbols...), from: from, to: to,
+	})
+}
+
+func (f *fakeGapEnqueuer) EnqueueBoundedBatch(exchange, marketType string, symbols []string, from, to time.Time) {
+	f.bounded = append(f.bounded, gapEnqueueCall{
 		exchange: exchange, marketType: marketType,
 		symbols: append([]string(nil), symbols...), from: from, to: to,
 	})

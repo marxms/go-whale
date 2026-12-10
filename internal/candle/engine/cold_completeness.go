@@ -63,6 +63,9 @@ const ColdGapEnqueueCooldown = 30 * time.Minute
 // from recovery, so the engine does not depend on the recovery package.
 type gapEnqueuer interface {
 	EnqueueBatch(exchangeID, marketType string, symbols []string, disconnectTime, reconnectTime time.Time)
+	// EnqueueBoundedBatch names the window END, so a repair of an old block does not re-read
+	// the present tail on every attempt.
+	EnqueueBoundedBatch(exchangeID, marketType string, symbols []string, disconnectTime, reconnectTime time.Time)
 }
 
 // gapBucketScanner names the EXACT missing buckets. The cold adapter implements it; the
@@ -219,7 +222,15 @@ func (m *ColdCompletenessMonitor) enqueueExactGaps(ctx context.Context, scope [2
 	}
 	total := 0
 	for _, tf := range m.tfReg.All() {
-		from := m.now().Add(-candle.CompletenessLookbackFor(tf))
+		// THE REPAIR WINDOW IS NOT THE METRIC WINDOW. The completeness metric floors at 48h
+		// so it stays cheap and converges; a hole that started five days ago begins BEFORE
+		// that window, so the window opens inside the hole and `lead` can never see its left
+		// edge — the scan reports nothing while the chart still shows the gap. Repair scans
+		// the 7 days the chart serves (wider only for coarse frames).
+		from := m.now().Add(-ColdGapEnqueueWindow)
+		if lookback := candle.CompletenessLookbackFor(tf); lookback > ColdGapEnqueueWindow {
+			from = m.now().Add(-lookback)
+		}
 		buckets, err := scanner.ScanGapBuckets(ctx, scope[0], scope[1], tf, from, active)
 		if err != nil {
 			logger.OrDiscard(m.log).Warn("cold completeness: exact gap scan failed; falling back to the window batch",
@@ -253,7 +264,7 @@ func (m *ColdCompletenessMonitor) enqueueExactGaps(ctx context.Context, scope [2
 					high = ts
 				}
 			}
-			enq.EnqueueBatch(scope[0], scope[1], []string{symbol}, time.UnixMilli(low), time.UnixMilli(high+tfMs))
+			enq.EnqueueBoundedBatch(scope[0], scope[1], []string{symbol}, time.UnixMilli(low), time.UnixMilli(high+tfMs))
 			total += len(stamps)
 		}
 	}
