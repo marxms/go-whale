@@ -4,6 +4,7 @@ package recovery
 
 import (
 	"context"
+	"strconv"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -66,6 +67,13 @@ type Manager struct {
 	targetedMu      sync.Mutex
 	targetedSeen    map[string]int64 // key -> last bucket enqueued, one per symbol/timeframe
 	provider        LatestTimestampProvider
+
+	// emptyMu guards the spans the venue CONFIRMED it has no data for. A gap that the
+	// exchange answers with zero candles (a weekend on a tokenized stock, a halt) is not a
+	// hole to retry forever: without this mark the completeness scan re-enqueues it every
+	// cycle and the repair burns REST weight on data that does not exist.
+	emptyMu      sync.Mutex
+	emptyBuckets map[string]time.Time // key -> expiry
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -493,6 +501,69 @@ func (m *Manager) safeProcess(ctx context.Context, workerID int, job RecoveryJob
 	m.process(ctx, workerID, job)
 }
 
+// confirmedEmptyTTL is how long a venue-confirmed empty span is trusted. Long enough to stop
+// the every-five-minute re-enqueue, short enough that a venue that later lists data is asked
+// again the same day.
+const confirmedEmptyTTL = 12 * time.Hour
+
+// confirmedEmptyCap bounds the map. A fleet-wide weekend can mark hundreds of thousands of
+// buckets; past the cap the oldest entries are dropped (a re-check, not a correctness loss).
+const confirmedEmptyCap = 200_000
+
+func emptyBucketKey(exchangeID, marketType, symbol, timeframe string, bucketMs int64) string {
+	return exchangeID + "|" + marketType + "|" + symbol + "|" + timeframe + "|" + strconv.FormatInt(bucketMs, 10)
+}
+
+// markConfirmedEmpty records the buckets of [fromMs, toMs) as absent at the venue. A zero-width
+// window marks the single bucket at fromMs.
+func (m *Manager) markConfirmedEmpty(exchangeID, marketType, symbol, timeframe string, fromMs, toMs int64) {
+	tfMs, ok := candle.ParseTimeframeMs(timeframe)
+	if !ok || tfMs <= 0 {
+		return
+	}
+	if toMs <= fromMs {
+		toMs = fromMs + tfMs
+	}
+	now := time.Now()
+	m.emptyMu.Lock()
+	defer m.emptyMu.Unlock()
+	if m.emptyBuckets == nil {
+		m.emptyBuckets = make(map[string]time.Time, 256)
+	}
+	if len(m.emptyBuckets) >= confirmedEmptyCap {
+		for k, exp := range m.emptyBuckets {
+			if now.After(exp) {
+				delete(m.emptyBuckets, k)
+			}
+		}
+		if len(m.emptyBuckets) >= confirmedEmptyCap {
+			// Still full: drop the map rather than grow without bound. The next scan asks
+			// once per span again, which is the pre-fix cost, not a wrong answer.
+			clear(m.emptyBuckets)
+		}
+	}
+	for ts := fromMs; ts < toMs; ts += tfMs {
+		m.emptyBuckets[emptyBucketKey(exchangeID, marketType, symbol, timeframe, ts)] = now.Add(confirmedEmptyTTL)
+	}
+}
+
+// BucketConfirmedEmpty reports whether the venue already answered "no data" for this bucket.
+// The completeness scan consults it before enqueuing a repair.
+func (m *Manager) BucketConfirmedEmpty(exchangeID, marketType, symbol, timeframe string, bucketMs int64) bool {
+	m.emptyMu.Lock()
+	defer m.emptyMu.Unlock()
+	key := emptyBucketKey(exchangeID, marketType, symbol, timeframe, bucketMs)
+	exp, ok := m.emptyBuckets[key]
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		delete(m.emptyBuckets, key)
+		return false
+	}
+	return true
+}
+
 func (m *Manager) scheduleRetry(job RecoveryJob, tf string, sinceMs int64, fetchLimit int) {
 	m.retry.Schedule(BackfillRetryJob{
 		ExchangeID: job.ExchangeID, MarketType: job.MarketType, Symbol: job.Symbol,
@@ -675,6 +746,14 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 		result, err := activeFiller.Fill(ctx, client, req)
 		if err == nil && len(result.Historical) == 0 && result.Current == nil {
 			emptyFills++
+			// The venue answered and had nothing for the named window. Remember the span so
+			// the scan stops asking; only a job that NAMED a window qualifies — a generic
+			// catch-up returning empty says nothing about a specific bucket.
+			if targeted {
+				m.markConfirmedEmpty(job.ExchangeID, internalMarketType, internalSymbol, tf, gapStart, gapStart+1)
+			} else if job.BoundedWindow {
+				m.markConfirmedEmpty(job.ExchangeID, internalMarketType, internalSymbol, tf, sinceMs, job.ReconnectTime.UnixMilli())
+			}
 		}
 		if err == nil && targeted {
 			// The fetch returned. This is the earliest point at which "the repair ran" is true.

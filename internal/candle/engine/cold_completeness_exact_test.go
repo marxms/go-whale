@@ -112,7 +112,7 @@ func TestColdCompleteness_PrefersExactBucketsOverWindowBatch(t *testing.T) {
 	// multi-day hole starts BEFORE the metric window, and a scan opening inside it sees no
 	// left edge at all.
 	fixed := time.Date(2026, 12, 10, 6, 0, 0, 0, time.UTC)
-	if want := fixed.Add(-14 * 24 * time.Hour); !scanner.from.Equal(want) {
+	if want := fixed.Add(-7 * 24 * time.Hour); !scanner.from.Equal(want) {
 		t.Fatalf("exact scan from = %v, want %v (ColdGapEnqueueWindow)", scanner.from, want)
 	}
 	if enq.targeted[0].symbol != "BTC/USDT" || enq.targeted[0].timeframe != "5m" || enq.targeted[0].timestamp != 1796880000000 {

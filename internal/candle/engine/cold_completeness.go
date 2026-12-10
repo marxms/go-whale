@@ -51,12 +51,15 @@ type ColdCompletenessMonitor struct {
 	now            func() time.Time
 }
 
-// ColdGapEnqueueWindow bounds the backfill a detected interior gap triggers. It covers
-// the windows the chart and the analyzer serve, not the whole retention. Fourteen days, not
-// seven: a symbol whose cold head stopped eight days ago and resumed with the live feed has
-// its hole STARTING before a seven-day window, so the window opened inside the hole and the
-// scan saw nothing while the chart showed the gap (measured on BAND).
-const ColdGapEnqueueWindow = 14 * 24 * time.Hour
+// ColdGapEnqueueWindow bounds the backfill a detected interior gap triggers. It covers the
+// windows the chart and the analyzer serve, not the whole retention.
+//
+// It stayed at seven days DELIBERATELY. Fourteen was tried and reverted: it swept the
+// pre-seed history of every symbol into one repair queue, and the measured effect was that
+// the REAL, current holes (CVC 1083, ENJ 1011) waited hours behind that backlog. The
+// pre-window class (a head stopped >7d ago, a live row now) stays visible through the
+// aggregate and is a follow-up, not a reason to starve today's repairs.
+const ColdGapEnqueueWindow = 7 * 24 * time.Hour
 
 // ColdGapEnqueueCooldown keeps one persistent gap from re-enqueuing the scope on every
 // scan while the repair is still running.
@@ -76,6 +79,12 @@ type gapEnqueuer interface {
 // is what flooded the cold pipeline.
 type gapBucketScanner interface {
 	ScanGapBuckets(ctx context.Context, exchange, marketType, timeframe string, from time.Time, activeSymbols map[string]struct{}) ([]candle.GapBucket, error)
+}
+
+// emptyBucketChecker tells the scan which buckets the venue already answered "no data" for.
+// *recovery.Manager implements it; a gap covered by it is not enqueued again.
+type emptyBucketChecker interface {
+	BucketConfirmedEmpty(exchangeID, marketType, symbol, timeframe string, bucketMs int64) bool
 }
 
 // targetedGapEnqueuer repairs one closed bucket. *recovery.Manager implements it, and it
@@ -244,6 +253,20 @@ func (m *ColdCompletenessMonitor) enqueueExactGaps(ctx context.Context, scope [2
 		}
 		if len(buckets) == 0 {
 			continue
+		}
+		// A weekend on a tokenized stock (or a halt) is not a hole: the venue already said
+		// it has nothing. Skipping the marked buckets is what stops the every-scan re-enqueue.
+		if checker, ok := enq.(emptyBucketChecker); ok {
+			kept := buckets[:0]
+			for _, b := range buckets {
+				if !checker.BucketConfirmedEmpty(scope[0], scope[1], b.Symbol, tf, b.Timestamp) {
+					kept = append(kept, b)
+				}
+			}
+			buckets = kept
+			if len(buckets) == 0 {
+				continue
+			}
 		}
 		tfMs, _ := candle.ParseTimeframeMs(tf)
 		bySymbol := make(map[string][]int64, len(buckets))
