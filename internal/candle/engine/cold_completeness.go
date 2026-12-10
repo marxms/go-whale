@@ -264,6 +264,15 @@ func (m *ColdCompletenessMonitor) enqueueExactGaps(ctx context.Context, scope [2
 				}
 			}
 			buckets = kept
+			// THE GAUGE COUNTS REPAIRABLE BUCKETS. A span the venue already answered
+			// "no data" for is complete by definition; leaving it in cold_missing_buckets
+			// made a correct system report a permanent hole (weekends on tokenized stocks).
+			symbols := make(map[string]struct{}, 8)
+			for _, b := range buckets {
+				symbols[b.Symbol] = struct{}{}
+			}
+			m.metrics.setColdMissingBuckets(scope[0], scope[1], tf, float64(len(buckets)))
+			m.metrics.setColdSymbolsWithGaps(scope[0], scope[1], tf, float64(len(symbols)))
 			if len(buckets) == 0 {
 				continue
 			}
