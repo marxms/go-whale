@@ -19,13 +19,18 @@ func TestProcess_EmptyTargetedFillMarksConfirmedEmpty(t *testing.T) {
 	if m.BucketConfirmedEmpty("binance", "future", "BTC/USDT", tf, bucket) {
 		t.Fatal("premature: nothing was marked yet")
 	}
-	m.process(t.Context(), 0, RecoveryJob{
+	job := RecoveryJob{
 		ExchangeID: "binance", MarketType: "future", Symbol: "BTC/USDT",
 		TargetedTimeframe: tf, TargetedBucket: bucket,
 		DisconnectTime: time.UnixMilli(bucket), ReconnectTime: time.UnixMilli(bucket),
-	})
+	}
+	m.process(t.Context(), 0, job)
+	if m.BucketConfirmedEmpty("binance", "future", "BTC/USDT", tf, bucket) {
+		t.Fatal("ONE empty answer confirmed the bucket: a provider hiccup would freeze a real repair")
+	}
+	m.process(t.Context(), 0, job)
 	if !m.BucketConfirmedEmpty("binance", "future", "BTC/USDT", tf, bucket) {
-		t.Fatal("an empty venue answer did not mark the bucket; the scan will retry it forever")
+		t.Fatal("two independent empty answers must confirm the bucket")
 	}
 	if m.BucketConfirmedEmpty("binance", "future", "BTC/USDT", tf, bucket+300_000) {
 		t.Fatal("the mark leaked to a neighbouring bucket")

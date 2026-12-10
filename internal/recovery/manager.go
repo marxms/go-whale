@@ -73,7 +73,7 @@ type Manager struct {
 	// hole to retry forever: without this mark the completeness scan re-enqueues it every
 	// cycle and the repair burns REST weight on data that does not exist.
 	emptyMu      sync.Mutex
-	emptyBuckets map[string]time.Time // key -> expiry
+	emptyBuckets map[string]emptyMark // key -> observations
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -518,6 +518,18 @@ func (m *Manager) safeProcess(ctx context.Context, workerID int, job RecoveryJob
 // again the same day.
 const confirmedEmptyTTL = 12 * time.Hour
 
+// confirmedEmptyMinObservations is how many INDEPENDENT empty answers a bucket needs before the
+// scan stops enqueuing it. One is not enough: a single empty answer can be a provider hiccup or
+// a partially empty window, and trusting it froze real repairs — measured on SNX, whose 227
+// buckets stopped being enqueued after the first pass and never recovered without a deploy.
+const confirmedEmptyMinObservations = 2
+
+// emptyMark counts the empty answers for one bucket and when they expire.
+type emptyMark struct {
+	count  int
+	expiry time.Time
+}
+
 // confirmedEmptyCap bounds the map. A fleet-wide weekend can mark hundreds of thousands of
 // buckets; past the cap the oldest entries are dropped (a re-check, not a correctness loss).
 const confirmedEmptyCap = 200_000
@@ -540,11 +552,11 @@ func (m *Manager) markConfirmedEmpty(exchangeID, marketType, symbol, timeframe s
 	m.emptyMu.Lock()
 	defer m.emptyMu.Unlock()
 	if m.emptyBuckets == nil {
-		m.emptyBuckets = make(map[string]time.Time, 256)
+		m.emptyBuckets = make(map[string]emptyMark, 256)
 	}
 	if len(m.emptyBuckets) >= confirmedEmptyCap {
-		for k, exp := range m.emptyBuckets {
-			if now.After(exp) {
+		for k, mark := range m.emptyBuckets {
+			if now.After(mark.expiry) {
 				delete(m.emptyBuckets, k)
 			}
 		}
@@ -555,7 +567,11 @@ func (m *Manager) markConfirmedEmpty(exchangeID, marketType, symbol, timeframe s
 		}
 	}
 	for ts := fromMs; ts < toMs; ts += tfMs {
-		m.emptyBuckets[emptyBucketKey(exchangeID, marketType, symbol, timeframe, ts)] = now.Add(confirmedEmptyTTL)
+		key := emptyBucketKey(exchangeID, marketType, symbol, timeframe, ts)
+		mark := m.emptyBuckets[key]
+		mark.count++
+		mark.expiry = now.Add(confirmedEmptyTTL)
+		m.emptyBuckets[key] = mark
 	}
 }
 
@@ -565,15 +581,15 @@ func (m *Manager) BucketConfirmedEmpty(exchangeID, marketType, symbol, timeframe
 	m.emptyMu.Lock()
 	defer m.emptyMu.Unlock()
 	key := emptyBucketKey(exchangeID, marketType, symbol, timeframe, bucketMs)
-	exp, ok := m.emptyBuckets[key]
+	mark, ok := m.emptyBuckets[key]
 	if !ok {
 		return false
 	}
-	if time.Now().After(exp) {
+	if time.Now().After(mark.expiry) {
 		delete(m.emptyBuckets, key)
 		return false
 	}
-	return true
+	return mark.count >= confirmedEmptyMinObservations
 }
 
 func (m *Manager) scheduleRetry(job RecoveryJob, tf string, sinceMs int64, fetchLimit int) {

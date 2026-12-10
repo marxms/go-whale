@@ -256,6 +256,7 @@ func (m *ColdCompletenessMonitor) enqueueExactGaps(ctx context.Context, scope [2
 		}
 		// A weekend on a tokenized stock (or a halt) is not a hole: the venue already said
 		// it has nothing. Skipping the marked buckets is what stops the every-scan re-enqueue.
+		seen, filtered := len(buckets), 0
 		if checker, ok := enq.(emptyBucketChecker); ok {
 			kept := buckets[:0]
 			for _, b := range buckets {
@@ -263,6 +264,7 @@ func (m *ColdCompletenessMonitor) enqueueExactGaps(ctx context.Context, scope [2
 					kept = append(kept, b)
 				}
 			}
+			filtered = seen - len(buckets)
 			buckets = kept
 			// THE GAUGE COUNTS REPAIRABLE BUCKETS. A span the venue already answered
 			// "no data" for is complete by definition; leaving it in cold_missing_buckets
@@ -277,12 +279,22 @@ func (m *ColdCompletenessMonitor) enqueueExactGaps(ctx context.Context, scope [2
 				continue
 			}
 		}
+		if filtered > 0 || seen > 500 {
+			logger.OrDiscard(m.log).Info("cold completeness: exact gap scan",
+				"exchange", scope[0], "market_type", scope[1], "timeframe", tf,
+				"seen", seen, "filtered_confirmed_empty", filtered, "kept", len(buckets))
+		}
 		tfMs, _ := candle.ParseTimeframeMs(tf)
 		bySymbol := make(map[string][]int64, len(buckets))
 		for _, b := range buckets {
 			bySymbol[b.Symbol] = append(bySymbol[b.Symbol], b.Timestamp)
 		}
 		for symbol, stamps := range bySymbol {
+			if len(stamps) > exactGapBatchThreshold*5 {
+				logger.OrDiscard(m.log).Info("cold completeness: large gap measured",
+					"exchange", scope[0], "market_type", scope[1], "timeframe", tf,
+					"symbol", symbol, "buckets", len(stamps))
+			}
 			if len(stamps) <= exactGapBatchThreshold {
 				for _, ts := range stamps {
 					enq.EnqueueTargetedBucket(scope[0], scope[1], symbol, tf, ts)

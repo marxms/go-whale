@@ -115,7 +115,11 @@ func TestColdCompleteness_PrefersExactBucketsOverWindowBatch(t *testing.T) {
 	if want := fixed.Add(-7 * 24 * time.Hour); !scanner.from.Equal(want) {
 		t.Fatalf("exact scan from = %v, want %v (ColdGapEnqueueWindow)", scanner.from, want)
 	}
-	if enq.targeted[0].symbol != "BTC/USDT" || enq.targeted[0].timeframe != "5m" || enq.targeted[0].timestamp != 1796880000000 {
-		t.Fatalf("first targeted repair = %+v, want BTC/USDT 5m at 1796880000000", enq.targeted[0])
+	got := map[string]int64{}
+	for _, tcall := range enq.targeted {
+		got[tcall.symbol] = tcall.timestamp
+	}
+	if len(got) != 2 || got["BTC/USDT"] != 1796880000000 || got["ETH/USDT"] != 1796879700000 {
+		t.Fatalf("targeted repairs = %+v, want BTC/USDT at 1796880000000 and ETH/USDT at 1796879700000", enq.targeted)
 	}
 }
