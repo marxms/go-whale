@@ -416,7 +416,9 @@ func (m *Manager) worker(ctx context.Context, id int) {
 	// thousands of exact buckets queued every scan, the window batches for large holes
 	// (a cut seed) never ran, so those symbols stayed frozen while the counter kept moving.
 	// One bulk job every priorityBurst keeps the settle priority without starving the rest.
-	const priorityBurst = 16
+	// Measured: with 16, a boot sweep of ~450 multi-timeframe jobs held the few large-hole
+	// batches for ~50 minutes; 4 keeps the settle prompt and drains the sweep in minutes.
+	const priorityBurst = 4
 	streak := 0
 	for {
 		if streak < priorityBurst {
