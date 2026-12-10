@@ -746,13 +746,13 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 		result, err := activeFiller.Fill(ctx, client, req)
 		if err == nil && len(result.Historical) == 0 && result.Current == nil {
 			emptyFills++
-			// The venue answered and had nothing for the named window. Remember the span so
-			// the scan stops asking; only a job that NAMED a window qualifies — a generic
-			// catch-up returning empty says nothing about a specific bucket.
+			// The venue answered and had nothing for THIS bucket. Only a targeted repair
+			// qualifies: a bounded window can be partially empty (a low-liquidity symbol
+			// inside a multi-day block), and marking the whole span poisoned real repairs —
+			// measured on COAI/DIS, whose last 218/211 buckets stopped being enqueued after
+			// one empty window answer.
 			if targeted {
 				m.markConfirmedEmpty(job.ExchangeID, internalMarketType, internalSymbol, tf, gapStart, gapStart+1)
-			} else if job.BoundedWindow {
-				m.markConfirmedEmpty(job.ExchangeID, internalMarketType, internalSymbol, tf, sinceMs, job.ReconnectTime.UnixMilli())
 			}
 		}
 		if err == nil && targeted {
