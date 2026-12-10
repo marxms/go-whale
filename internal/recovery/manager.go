@@ -5,6 +5,7 @@ package recovery
 import (
 	"context"
 	"strconv"
+	"strings"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -337,6 +338,9 @@ func (m *Manager) enqueueBatch(exchangeID, marketType string, symbols []string, 
 		"exchange", exchangeID,
 		"market_type", marketType,
 		"symbols", len(symbols),
+		// The sample is bounded: a fleet sweep names a few, a single-symbol repair names
+		// itself. Without it a missing window for one symbol was invisible in the log.
+		"symbols_sample", sampleSymbols(symbols, 3),
 		"gap", gapDuration.Round(time.Second),
 		"delay", delay)
 
@@ -511,6 +515,22 @@ func (m *Manager) safeProcess(ctx context.Context, workerID int, job RecoveryJob
 		}
 	}()
 	m.process(ctx, workerID, job)
+}
+
+// sampleSymbols names up to limit symbols for a log line. A fleet sweep would otherwise
+// print hundreds of names (or none, which is worse: the window is unattributable).
+func sampleSymbols(symbols []string, limit int) string {
+	if len(symbols) == 0 {
+		return ""
+	}
+	if limit <= 0 || limit > len(symbols) {
+		limit = len(symbols)
+	}
+	out := strings.Join(symbols[:limit], ",")
+	if len(symbols) > limit {
+		out += fmt.Sprintf(" (+%d)", len(symbols)-limit)
+	}
+	return out
 }
 
 // confirmedEmptyTTL is how long a venue-confirmed empty span is trusted. Long enough to stop

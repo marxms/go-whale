@@ -290,7 +290,7 @@ func (m *ColdCompletenessMonitor) enqueueExactGaps(ctx context.Context, scope [2
 			bySymbol[b.Symbol] = append(bySymbol[b.Symbol], b.Timestamp)
 		}
 		for symbol, stamps := range bySymbol {
-			if len(stamps) > exactGapBatchThreshold*5 {
+			if len(stamps) > exactGapBatchThreshold {
 				logger.OrDiscard(m.log).Info("cold completeness: large gap measured",
 					"exchange", scope[0], "market_type", scope[1], "timeframe", tf,
 					"symbol", symbol, "buckets", len(stamps))
