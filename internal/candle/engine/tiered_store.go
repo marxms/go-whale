@@ -712,9 +712,67 @@ func (ts *TieredStore) coldWriteFloor(now time.Time) (time.Time, bool) {
 // hot-only. Every in-retention candle reaches the writer, including OHLCV-only buckets, because
 // PersistSeedBatch already protects missing taker measurements. An abort leaves later candles
 // unadmitted; admitted entries belong to the pipeline and must not be replayed.
+// coldDiffThreshold is the batch size above which the cold append asks what the tier already
+// holds. Below it the read costs more than the redundant writes.
+const coldDiffThreshold = 128
+
+// withoutExistingColdBuckets removes the bars the durable tier already stores. A repair whose
+// write budget expires mid-way used to restart from the head on every retry — the same ~800
+// bars re-admitted forever while the oldest ~150 of the block never arrived. With the diff,
+// each attempt starts where the tier actually is.
+//
+// A failed read returns the batch UNCHANGED: not knowing what exists must never drop a bar.
+func (ts *TieredStore) withoutExistingColdBuckets(ctx context.Context, exchange, marketType, symbol, timeframe string, cs []candle.Candle) []candle.Candle {
+	if ts.cold == nil {
+		return cs
+	}
+	tfMs, ok := candle.ParseTimeframeMs(timeframe)
+	if !ok || tfMs <= 0 {
+		return cs
+	}
+	minTs, maxTs := cs[0].Timestamp, cs[0].Timestamp
+	for _, c := range cs {
+		if c.Timestamp < minTs {
+			minTs = c.Timestamp
+		}
+		if c.Timestamp > maxTs {
+			maxTs = c.Timestamp
+		}
+	}
+	expected := candle.ExpectedBuckets(minTs, maxTs, tfMs)
+	if expected <= 0 || expected > 5000 {
+		return cs
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	rows, err := ts.cold.QueryRange(readCtx, exchange, marketType, symbol, timeframe,
+		time.UnixMilli(minTs), time.UnixMilli(maxTs), int(expected))
+	if err != nil {
+		return cs
+	}
+	if len(rows) == 0 {
+		return cs
+	}
+	exists := make(map[int64]struct{}, len(rows))
+	for _, c := range rows {
+		exists[c.Timestamp] = struct{}{}
+	}
+	out := make([]candle.Candle, 0, len(cs))
+	for _, c := range cs {
+		if _, ok := exists[c.Timestamp]; ok {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
 func (ts *TieredStore) appendClosedToCold(ctx context.Context, exchange, marketType, symbol, timeframe string, cs []candle.Candle) error {
 	if ts.coldAppender == nil {
 		return nil
+	}
+	if len(cs) > coldDiffThreshold {
+		cs = ts.withoutExistingColdBuckets(ctx, exchange, marketType, symbol, timeframe, cs)
 	}
 	var cutoff int64
 	if floor, clamped := ts.coldWriteFloor(time.Now()); clamped {
