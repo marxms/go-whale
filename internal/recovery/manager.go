@@ -22,6 +22,12 @@ const (
 	DefaultQueueSize    = 8224
 	DefaultPendingLimit = 8224
 	DefaultFetchTimeout = 30 * time.Second
+	// DefaultWriteTimeout bounds the COLD admission of a backfill, separate from the fetch.
+	// A repair window of seven days of 5m is ~2000 buckets; at the pipeline's drain rate
+	// that does not fit the 30s fetch budget, and sharing one deadline made every deep
+	// repair abort after admitting the first candles. The write gets its own, longer budget;
+	// the pipeline still fails fast on its own no-progress guard when the store is dead.
+	DefaultWriteTimeout = 2 * time.Minute
 	DefaultMinDelay     = 2 * time.Second
 	// TargetedSettleDelay is the wait before fetching a bucket that has just closed, so the
 	// exchange's kline has settled before we adopt it as authoritative.
@@ -454,8 +460,14 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 		return
 	}
 
+	parentCtx := ctx
 	ctx, cancel := context.WithTimeout(ctx, DefaultFetchTimeout)
 	defer cancel()
+	// The cold admission runs on its own deadline: a deep window's fetch can finish inside
+	// 30s while the enqueue of thousands of buckets cannot. Sharing the fetch deadline made
+	// the repair abort mid-write and the gap re-appear on the next scan.
+	writeCtx, writeCancel := context.WithTimeout(parentCtx, DefaultWriteTimeout)
+	defer writeCancel()
 
 	internalSymbol := market.NormalizeSymbol(job.Symbol)
 	mt, err := market.FromConfig(job.MarketType)
@@ -638,6 +650,7 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 
 		seeded := false
 		targetedWriteFailed := false
+		writeFailed := false
 		var historicalCandles []candle.Candle
 		fetchedHistorical := result.Historical
 		if targeted {
@@ -677,9 +690,10 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 			historicalCandles[i].RequestedAt = requestedAt
 		}
 		if len(historicalCandles) > 0 {
-			if err := m.writer.SeedCandlesBatch(ctx, job.ExchangeID, internalMarketType, internalSymbol, tf, historicalCandles); err != nil {
+			if err := m.writer.SeedCandlesBatch(writeCtx, job.ExchangeID, internalMarketType, internalSymbol, tf, historicalCandles); err != nil {
 				errorCount++
 				targetedWriteFailed = targeted
+				writeFailed = true
 				logger.OrDiscard(m.log).Warn("gap recovery worker: backfill failed",
 					"worker", workerID,
 					"exchange", job.ExchangeID,
@@ -688,6 +702,10 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 					"timeframe", tf,
 					"candles", len(historicalCandles),
 					"error", err)
+				// A failed admission is NOT retried by the validator: the validator reads the
+				// HOT tier, where the same call may have landed, so a cold-only failure looks
+				// complete. Schedule the retry here, where the failure is known.
+				m.scheduleRetry(job, tf, sinceMs, fetchLimit)
 			} else {
 				backfilled += len(historicalCandles)
 			}
@@ -715,7 +733,7 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 				c.Source = string(candle.CandleMergeSourceRESTTotal)
 				c.FetchedAt = fetchedAt
 				c.RequestedAt = requestedAt
-				if err := m.writer.SeedCurrentBucketCandle(ctx, job.ExchangeID, internalMarketType, internalSymbol, tf, c); err != nil {
+				if err := m.writer.SeedCurrentBucketCandle(writeCtx, job.ExchangeID, internalMarketType, internalSymbol, tf, c); err != nil {
 					errorCount++
 					logger.OrDiscard(m.log).Warn("gap recovery worker: store failed",
 						"worker", workerID,
@@ -740,7 +758,7 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 			// An interior repair has no obligation to close unrelated holes. Compare the values
 			// the filler measured and require a successful write admission; neither claims the
 			// cold WAL has applied the row.
-			stored, queryErr := m.writer.GetCandlesByScoreRange(ctx, job.ExchangeID, internalMarketType, internalSymbol, tf, gapStart, gapStart)
+			stored, queryErr := m.writer.GetCandlesByScoreRange(writeCtx, job.ExchangeID, internalMarketType, internalSymbol, tf, gapStart, gapStart)
 			fetchedTarget := len(historicalCandles) > 0
 			matchesTarget := false
 			if fetchedTarget {
@@ -766,7 +784,9 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 			missing := 0
 			if !validTarget {
 				missing = 1
-				m.scheduleRetry(job, tf, sinceMs, fetchLimit)
+				if !writeFailed {
+					m.scheduleRetry(job, tf, sinceMs, fetchLimit)
+				}
 			} else {
 				completedTargeted = true
 			}
@@ -774,7 +794,7 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 		} else if len(historicalCandles) > 0 || seeded {
 			// The missing count is the only number that says how bad the remaining hole is;
 			// without it every failure looked identical.
-			ok, missing := m.validator.Validate(ctx, job.ExchangeID, internalMarketType, internalSymbol, tf, gapStart, currentBucket)
+			ok, missing := m.validator.Validate(writeCtx, job.ExchangeID, internalMarketType, internalSymbol, tf, gapStart, currentBucket)
 			m.recordValidation(job.ExchangeID, internalMarketType, ok, missing)
 			if !ok {
 				logger.OrDiscard(m.log).Warn("gap recovery: backfill validation failed; buckets still missing",
@@ -783,7 +803,9 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 					"symbol", job.Symbol,
 					"timeframe", tf,
 					"missing", missing)
-				m.scheduleRetry(job, tf, sinceMs, fetchLimit)
+				if !writeFailed {
+					m.scheduleRetry(job, tf, sinceMs, fetchLimit)
+				}
 			}
 		}
 

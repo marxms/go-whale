@@ -37,6 +37,12 @@ func TestTieredStore_appendClosedToCold(t *testing.T) {
 		if len(fake.got) != 3 {
 			t.Fatalf("want 3 routed to cold, got %d", len(fake.got))
 		}
+		// NEWEST FIRST: the admission budget is finite and a deep repair window can exceed
+		// it. Ascending order spent the budget on history already stored and expired before
+		// reaching the head, so the visible tail gap survived every pass.
+		if got := []int64{fake.got[0].Timestamp, fake.got[1].Timestamp, fake.got[2].Timestamp}; got[0] != 3000 || got[1] != 2000 || got[2] != 1000 {
+			t.Fatalf("cold admission order = %v, want newest first (3000,2000,1000)", got)
+		}
 	})
 
 	// The write floor is the table's POLICY, not a standalone duration. `RetentionDays: 1`

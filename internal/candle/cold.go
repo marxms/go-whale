@@ -120,4 +120,8 @@ type ScopeCompleteness struct {
 	// SymbolsPresent is how many DISTINCT symbols returned any row for this scope
 	// inside the lookback window. Zero means the scope wrote nothing at all.
 	SymbolsPresent int
+	// GapSymbols names the symbols that are missing at least one bucket. The backfill must
+	// enqueue THESE, not the whole active set: enqueuing a full scope for one lagging symbol
+	// turns a bounded repair into a fleet-wide re-fetch every scan.
+	GapSymbols []string
 }

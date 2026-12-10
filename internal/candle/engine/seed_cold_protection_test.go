@@ -91,8 +91,18 @@ func TestPersistSeedBatch_ColdTakerSurvivesOutsideRingAndSparseBatch(t *testing.
 			if len(appender.got) != 2 {
 				t.Fatalf("unexpected cold rows: %+v", appender.got)
 			}
-			for i, want := range []candle.Candle{stored[0], stored[9]} {
-				got := appender.got[i]
+			// The cold admission is NEWEST FIRST on purpose (a bounded window must install the
+			// head before history); what this test guards is that BOTH endpoints keep their cold
+			// measurement, not the order they were admitted in.
+			byTs := make(map[int64]candle.Candle, len(appender.got))
+			for _, c := range appender.got {
+				byTs[c.Timestamp] = c
+			}
+			for _, want := range []candle.Candle{stored[0], stored[9]} {
+				got, ok := byTs[want.Timestamp]
+				if !ok {
+					t.Fatalf("cold row for ts=%d missing: %+v", want.Timestamp, appender.got)
+				}
 				if got.Timestamp != want.Timestamp || got.Open != want.Open || got.High != want.High || got.Low != want.Low || got.Close != want.Close || got.Volume != want.Volume || got.TakerBuyVolume != want.TakerBuyVolume || got.TakerSellVolume != want.TakerSellVolume {
 					t.Fatalf("cold measurement erased: got %+v want %+v", got, want)
 				}

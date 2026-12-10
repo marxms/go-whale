@@ -721,7 +721,14 @@ func (ts *TieredStore) appendClosedToCold(ctx context.Context, exchange, marketT
 		cutoff = floor.UnixMilli()
 	}
 	appended := 0
-	for i := range cs {
+	// NEWEST FIRST. The admission is bounded by the caller's deadline, and a long seed
+	// window (seven days of 5m = ~2000 buckets) does not fit it when the cold pipeline is
+	// busy. Ascending order spent the whole budget re-admitting history that was already
+	// stored and expired before reaching the head — the tail gap the operator could see
+	// survived every pass. Descending order admits the head first, so a cut leaves the OLD
+	// history for the next scan and never the visible edge. The write is idempotent (DEDUP),
+	// so re-admitting an existing bucket is harmless.
+	for i := len(cs) - 1; i >= 0; i-- {
 		if cutoff > 0 && cs[i].Timestamp < cutoff {
 			continue // would re-create a partition retention already dropped
 		}

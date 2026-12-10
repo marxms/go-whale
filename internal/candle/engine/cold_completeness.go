@@ -139,6 +139,8 @@ func (m *ColdCompletenessMonitor) scanOnce(ctx context.Context) error {
 
 	for scope, expected := range scopeSymbols {
 		var scopeMissing int64
+		// Only the symbols with a measured gap enter the repair, not the whole active set.
+		gapSymbols := make(map[string]struct{})
 		for _, tf := range m.tfReg.All() {
 			res, err := m.cold.ScanScopeCompleteness(ctx, scope[0], scope[1], tf, activeByScope[scope])
 			if err != nil {
@@ -147,6 +149,9 @@ func (m *ColdCompletenessMonitor) scanOnce(ctx context.Context) error {
 				continue
 			}
 			scopeMissing += res.MissingBuckets
+			for _, sym := range res.GapSymbols {
+				gapSymbols[sym] = struct{}{}
+			}
 			m.metrics.setColdMissingBuckets(scope[0], scope[1], tf, float64(res.MissingBuckets))
 			m.metrics.setColdSymbolsWithGaps(scope[0], scope[1], tf, float64(res.SymbolsWithGaps))
 
@@ -174,7 +179,7 @@ func (m *ColdCompletenessMonitor) scanOnce(ctx context.Context) error {
 					"lookback", candle.CompletenessLookback)
 			}
 		}
-		m.enqueueGapBackfill(scope, scopeMissing, activeByScope[scope])
+		m.enqueueGapBackfill(scope, scopeMissing, gapSymbols)
 	}
 	return nil
 }
@@ -184,16 +189,16 @@ func (m *ColdCompletenessMonitor) scanOnce(ctx context.Context) error {
 // periodic pass never enqueues it. The completeness scan is the only signal that sees
 // the interior hole; it becomes a bounded backfill here, with a cooldown so one
 // persistent gap does not re-enqueue the scope on every scan while the repair runs.
-func (m *ColdCompletenessMonitor) enqueueGapBackfill(scope [2]string, missing int64, active map[string]struct{}) {
-	if missing <= 0 || m.gap == nil || len(active) == 0 {
+func (m *ColdCompletenessMonitor) enqueueGapBackfill(scope [2]string, missing int64, gaps map[string]struct{}) {
+	if missing <= 0 || m.gap == nil || len(gaps) == 0 {
 		return
 	}
 	now := m.now()
 	if last, ok := m.lastGapEnqueue[scope]; ok && now.Sub(last) < ColdGapEnqueueCooldown {
 		return
 	}
-	symbols := make([]string, 0, len(active))
-	for symbol := range active {
+	symbols := make([]string, 0, len(gaps))
+	for symbol := range gaps {
 		symbols = append(symbols, symbol)
 	}
 	m.lastGapEnqueue[scope] = now

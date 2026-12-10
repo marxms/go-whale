@@ -112,7 +112,7 @@ func TestScanScopeCompleteness_SymbolWithoutRowsDoesNotEnter(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got != (candle.ScopeCompleteness{}) {
+			if got.MissingBuckets != 0 || got.SymbolsPresent != 0 || got.SymbolsWithGaps != 0 || len(got.GapSymbols) != 0 {
 				t.Fatalf("a symbol with no measurable row entered the count: %+v", got)
 			}
 		})

@@ -985,6 +985,7 @@ func (q *Store) ScanScopeCompleteness(ctx context.Context, exchange, marketType,
 		if missing > 0 {
 			out.MissingBuckets += missing
 			out.SymbolsWithGaps++
+			out.GapSymbols = append(out.GapSymbols, sym)
 		}
 	}
 	if err := rows.Err(); err != nil {

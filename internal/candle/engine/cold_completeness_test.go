@@ -34,11 +34,12 @@ func TestExpectedBuckets(t *testing.T) {
 }
 
 type fakeScanner struct {
-	calls   int
-	missing int64
-	gaps    int
-	present int
-	err     error
+	calls      int
+	missing    int64
+	gaps       int
+	present    int
+	gapSymbols []string
+	err        error
 	// scopes records the arguments of every call, including the optional active set.
 	scopes []scannedScope
 }
@@ -55,6 +56,7 @@ func (f *fakeScanner) ScanScopeCompleteness(_ context.Context, exchange, marketT
 		MissingBuckets:  f.missing,
 		SymbolsWithGaps: f.gaps,
 		SymbolsPresent:  f.present,
+		GapSymbols:      f.gapSymbols,
 	}, f.err
 }
 
@@ -165,7 +167,7 @@ func TestColdCompletenessEnqueuesBackfillOnInteriorGap(t *testing.T) {
 		{Exchange: "binance", MarketType: "future", Symbol: "BTC/USDT"},
 		{Exchange: "binance", MarketType: "future", Symbol: "ETH/USDT"},
 	}}
-	scanner := &fakeScanner{missing: 5, gaps: 1, present: 2}
+	scanner := &fakeScanner{missing: 5, gaps: 1, present: 2, gapSymbols: []string{"BTC/USDT"}}
 	m := NewColdCompletenessMonitor(scanner, lister, tfReg, time.Minute)
 	enq := &fakeGapEnqueuer{}
 	m.SetGapEnqueuer(enq)
@@ -182,8 +184,8 @@ func TestColdCompletenessEnqueuesBackfillOnInteriorGap(t *testing.T) {
 	if call.exchange != "binance" || call.marketType != "future" {
 		t.Fatalf("scope=%s:%s want binance:future", call.exchange, call.marketType)
 	}
-	if len(call.symbols) != 2 {
-		t.Fatalf("symbols=%v want the two active symbols", call.symbols)
+	if len(call.symbols) != 1 || call.symbols[0] != "BTC/USDT" {
+		t.Fatalf("symbols=%v want only the symbol the scan measured with a gap", call.symbols)
 	}
 	if want := fixed.Add(-ColdGapEnqueueWindow); !call.from.Equal(want) || !call.to.Equal(fixed) {
 		t.Fatalf("window=[%s,%s] want [%s,%s]", call.from, call.to, want, fixed)
