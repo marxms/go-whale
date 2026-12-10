@@ -250,11 +250,12 @@ func (ts *TieredStore) PersistSeedBatch(ctx context.Context, exchange, marketTyp
 		return err // No degraded replacement reaches either durable tier after a failed read.
 	}
 	repairErr := ts.admitSeedRepairs(ctx, exchange, marketType, symbol, timeframe, merged)
-	// A failed ancestor admission must not suppress the independent hot write.
-	var coldErr error
-	if repairErr == nil {
-		coldErr = ts.appendClosedToCold(ctx, exchange, marketType, symbol, timeframe, protected)
-	}
+	// THE MAIN BATCH REACHES THE COLD TIER EVEN WHEN AN ANCESTOR REPAIR FAILED. The two are
+	// independent admissions: the ancestor path asks the ring's OLDEST bars in, the main batch
+	// is the seed's own window. Skipping the main one because an ancestor could not be
+	// admitted left the visible hole in place — measured on CVC, whose boot seed logged the
+	// fold and wrote nothing, so the 288-bucket interior hole survived every restart.
+	coldErr := ts.appendClosedToCold(ctx, exchange, marketType, symbol, timeframe, protected)
 	redisErr := ts.redis.SeedCandlesBatch(ctx, exchange, marketType, symbol, timeframe, raw)
 	if repairErr != nil {
 		return repairErr
