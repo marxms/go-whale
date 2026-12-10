@@ -23,7 +23,13 @@ const (
 	DefaultWorkers      = 10
 	DefaultQueueSize    = 8224
 	DefaultPendingLimit = 8224
-	DefaultFetchTimeout = 30 * time.Second
+	// DefaultPriorityWorkers is the share of the pool dedicated to the priority lane. The
+	// lane carries the bounded window batches (large holes) and the targeted settles; the
+	// bulk lane carries the reconnect sweeps, whose per-job delay sleeps INSIDE the worker.
+	// Sharing one pool let a sweep flood park every worker in that sleep while the large-hole
+	// batches sat queued with failed=0 (measured: XOM/USDBRL, 20+ minutes).
+	DefaultPriorityWorkers = 3
+	DefaultFetchTimeout    = 30 * time.Second
 	// DefaultWriteTimeout bounds the COLD admission of a backfill, separate from the fetch.
 	// A repair window of seven days of 5m is ~2000 buckets; at the pipeline's drain rate
 	// that does not fit the 30s fetch budget, and sharing one deadline made every deep
@@ -76,6 +82,13 @@ type Manager struct {
 	emptyMu      sync.Mutex
 	emptyBuckets map[string]emptyMark // key -> observations
 
+	// delayed holds jobs whose START is scheduled in the future. Sleeping inside the worker
+	// for a settle delay parked the whole pool: ~500 just-closed buckets per scan × 15s
+	// occupied every worker and the large-hole batches sat queued behind them. The delay is
+	// queue-level now; a worker never sleeps on it.
+	delayedMu sync.Mutex
+	delayed   []delayedJob
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -88,7 +101,8 @@ type Manager struct {
 
 	log *slog.Logger
 
-	maxWorkers int
+	maxWorkers      int
+	priorityWorkers int
 	tfReg      *candle.TimeframeRegistry
 
 	// No-progress breaker and aggregate REST budget; both are always active.
@@ -123,6 +137,7 @@ func NewManager(store StorageWriter, maxWorkers int, tfReg *candle.TimeframeRegi
 		ctx:             ctx,
 		cancel:          cancel,
 		maxWorkers:      maxWorkers,
+		priorityWorkers: defaultPriorityWorkers(maxWorkers),
 		tfReg:           tfReg,
 		breaker:         newNoProgressBreaker(DefaultNoProgressK, DefaultNoProgressBackoff, DefaultFreshnessGraceMs),
 		budget:          newRESTBudget(DefaultRESTBudgetPerSec, DefaultRESTBudgetBurst),
@@ -205,10 +220,18 @@ func (m *Manager) Start(ctx context.Context) {
 
 	for i := 0; i < m.maxWorkers; i++ {
 		m.wg.Add(1)
-		go m.worker(runCtx, i)
+		// The first priorityWorkers serve the priority lane EXCLUSIVELY: a bounded batch
+		// must run even while every bulk worker sleeps on a reconnect sweep's delay.
+		go m.worker(runCtx, i, i < m.priorityWorkers)
 	}
 	m.retry.Start(runCtx)
-	logger.OrDiscard(m.log).Info("gap recovery manager started", "workers", m.maxWorkers)
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		m.delayedLoop(runCtx)
+	}()
+	logger.OrDiscard(m.log).Info("gap recovery manager started",
+		"workers", m.maxWorkers, "priority_workers", m.priorityWorkers)
 }
 
 // Stop cancels workers and closes shared resources.
@@ -438,8 +461,37 @@ func (m *Manager) ForceBackfill(req BackfillRequest) BackfillResponse {
 }
 
 // worker processes recovery jobs from the queue.
-func (m *Manager) worker(ctx context.Context, id int) {
+// defaultPriorityWorkers is the dedicated share of the pool. Zero when there is a single
+// worker: splitting one worker would remove the bulk lane instead of protecting the priority.
+func defaultPriorityWorkers(maxWorkers int) int {
+	if maxWorkers <= 1 {
+		return 0
+	}
+	share := maxWorkers / 3
+	if share < 1 {
+		share = 1
+	}
+	if share >= maxWorkers {
+		share = maxWorkers - 1
+	}
+	return share
+}
+
+func (m *Manager) worker(ctx context.Context, id int, priorityOnly bool) {
 	defer m.wg.Done()
+	if priorityOnly {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case job, ok := <-m.queue.ReadPriority():
+				if !ok {
+					return
+				}
+				m.safeProcess(ctx, id, job)
+			}
+		}
+	}
 	// PRIORITY IS BOUNDED, NOT ABSOLUTE. Checking the priority channel before the bulk one
 	// used to starve the bulk queue whenever targeted repairs outnumbered workers: with
 	// thousands of exact buckets queued every scan, the window batches for large holes
@@ -622,13 +674,68 @@ func (m *Manager) scheduleRetry(job RecoveryJob, tf string, sinceMs int64, fetch
 	})
 }
 
-func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
-	if job.Delay > 0 {
+// delayedJob is one job waiting for its start instant.
+type delayedJob struct {
+	at  time.Time
+	job RecoveryJob
+}
+
+// scheduleDelayed parks the job until its delay elapses, WITHOUT holding a worker.
+func (m *Manager) scheduleDelayed(job RecoveryJob) {
+	m.delayedMu.Lock()
+	m.delayed = append(m.delayed, delayedJob{at: time.Now().Add(job.Delay), job: job})
+	m.delayedMu.Unlock()
+}
+
+// delayedLoop promotes due jobs back into their lane. A 200ms tick bounds the start skew;
+// the settle window is seconds, so the skew is noise.
+func (m *Manager) delayedLoop(ctx context.Context) {
+	t := time.NewTicker(200 * time.Millisecond)
+	defer t.Stop()
+	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(job.Delay):
+		case now := <-t.C:
+			var due []RecoveryJob
+			m.delayedMu.Lock()
+			keep := m.delayed[:0]
+			for _, d := range m.delayed {
+				if d.at.After(now) {
+					keep = append(keep, d)
+					continue
+				}
+				due = append(due, d.job)
+			}
+			m.delayed = keep
+			m.delayedMu.Unlock()
+			for _, job := range due {
+				m.requeueDue(job)
+			}
 		}
+	}
+}
+
+// requeueDue returns a due job to the lane its intent belongs to, with the delay spent.
+func (m *Manager) requeueDue(job RecoveryJob) {
+	job.Delay = 0
+	if job.TargetedBucket > 0 || job.BoundedWindow {
+		m.queue.EnqueuePriority(job)
+		return
+	}
+	m.queue.Enqueue(job)
+	m.queue.Promote(DefaultPromoteBatch)
+}
+
+func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
+	if job.Delay > 0 {
+		// Queue-level scheduling: the worker returns immediately and takes other work
+		// while this job waits. Sleeping here is what starved the large-hole batches.
+		if ctx.Err() != nil {
+			return
+		}
+		m.scheduleDelayed(job)
+		return
 	}
 
 	client, err := m.clientPool.Get(job.ExchangeID, job.MarketType)

@@ -91,3 +91,40 @@ func TestEnqueueBoundedBatch_UsesPriorityWithoutDelay(t *testing.T) {
 	default:
 	}
 }
+
+// A dedicated priority worker must run a bounded batch even while the bulk workers are all
+// parked in a reconnect sweep's start delay. Before the split, a sweep flood slept every
+// worker and the batch sat queued with failed=0 (measured: XOM/USDBRL, 20+ minutes).
+func TestBoundedBatchRunsWhileBulkJobsAreDelayed(t *testing.T) {
+	const tf = "5m"
+	w := &symbolRecordingWriter{recordingWriter: newRecordingWriter()}
+	now := time.Now()
+	c := candle.Candle{Timestamp: now.Add(-10 * time.Minute).Truncate(5 * time.Minute).UnixMilli(), Open: 1, High: 1, Low: 1, Close: 1, Volume: 1}
+	m := newTestManager(fakeFiller{historical: []candle.Candle{c}}, w, staleProvider{ts: now.Add(-2 * time.Hour).UnixMilli()})
+	m.tfReg = candle.NewTimeframeRegistry([]string{tf})
+	m.maxWorkers = 2
+	m.priorityWorkers = 1
+
+	// Two bulk jobs with a 3s start delay occupy the single bulk worker.
+	for _, sym := range []string{"BULK1/USDT", "BULK2/USDT"} {
+		if got := m.queue.Enqueue(RecoveryJob{
+			ExchangeID: "binance", MarketType: "future", Symbol: sym,
+			DisconnectTime: now.Add(-time.Hour), ReconnectTime: now, Delay: 3 * time.Second,
+		}); got != enqueueResultQueued {
+			t.Fatalf("bulk enqueue = %v", got)
+		}
+	}
+	m.EnqueueBoundedBatch("binance", "future", []string{"XOM/USDT"}, now.Add(-21*time.Hour), now)
+
+	m.Start(t.Context())
+	defer m.Stop()
+
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if w.count("XOM/USDT") > 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("bounded batch did not run while the bulk worker slept (bulk runs: %d) — the priority lane has no dedicated worker", w.count("BULK1/USDT")+w.count("BULK2/USDT"))
+}
