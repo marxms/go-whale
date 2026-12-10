@@ -72,8 +72,10 @@ type gapBucketScanner interface {
 	ScanGapBuckets(ctx context.Context, exchange, marketType, timeframe string, from time.Time, activeSymbols map[string]struct{}) ([]candle.GapBucket, error)
 }
 
-// targetedGapEnqueuer repairs one closed bucket. *recovery.Manager implements it.
+// targetedGapEnqueuer repairs one closed bucket. *recovery.Manager implements it, and it
+// also carries the window batch for the large-block fallback.
 type targetedGapEnqueuer interface {
+	gapEnqueuer
 	EnqueueTargetedBucket(exchangeID, marketType, symbol, timeframe string, bucketOpenTime int64)
 }
 
@@ -198,6 +200,12 @@ func (m *ColdCompletenessMonitor) scanOnce(ctx context.Context) error {
 	return nil
 }
 
+// exactGapBatchThreshold is the contiguous-gap size above which a WINDOW batch beats
+// per-bucket repairs. A seed cut mid-way leaves a block of thousands of buckets; one
+// paginated fetch (2 requests) repairs it, while bucket-by-bucket would spend one REST call
+// per bar and starve the budget.
+const exactGapBatchThreshold = 100
+
 // enqueueExactGaps repairs the measured buckets one by one. It reports false when the
 // capability is absent or the scan failed, so the caller falls back to the window batch.
 func (m *ColdCompletenessMonitor) enqueueExactGaps(ctx context.Context, scope [2]string, active map[string]struct{}) bool {
@@ -218,10 +226,36 @@ func (m *ColdCompletenessMonitor) enqueueExactGaps(ctx context.Context, scope [2
 				"exchange", scope[0], "market_type", scope[1], "timeframe", tf, "error", err)
 			return false
 		}
-		for _, b := range buckets {
-			enq.EnqueueTargetedBucket(scope[0], scope[1], b.Symbol, tf, b.Timestamp)
+		if len(buckets) == 0 {
+			continue
 		}
-		total += len(buckets)
+		tfMs, _ := candle.ParseTimeframeMs(tf)
+		bySymbol := make(map[string][]int64, len(buckets))
+		for _, b := range buckets {
+			bySymbol[b.Symbol] = append(bySymbol[b.Symbol], b.Timestamp)
+		}
+		for symbol, stamps := range bySymbol {
+			if len(stamps) <= exactGapBatchThreshold {
+				for _, ts := range stamps {
+					enq.EnqueueTargetedBucket(scope[0], scope[1], symbol, tf, ts)
+				}
+				total += len(stamps)
+				continue
+			}
+			// A block this size is a seed that was cut, not a handful of reconnects: one
+			// window batch is both cheaper and bounded by the fetch pagination.
+			low, high := stamps[0], stamps[0]
+			for _, ts := range stamps {
+				if ts < low {
+					low = ts
+				}
+				if ts > high {
+					high = ts
+				}
+			}
+			enq.EnqueueBatch(scope[0], scope[1], []string{symbol}, time.UnixMilli(low), time.UnixMilli(high+tfMs))
+			total += len(stamps)
+		}
 	}
 	if total > 0 {
 		logger.OrDiscard(m.log).Info("cold completeness: exact gap buckets enqueued",

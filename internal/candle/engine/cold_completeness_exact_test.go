@@ -33,8 +33,47 @@ func (f *fakeTargetedEnqueuer) EnqueueTargetedBucket(_, _, symbol, timeframe str
 	f.targeted = append(f.targeted, targetedCall{symbol: symbol, timeframe: timeframe, timestamp: bucketOpenTime})
 }
 
-// The exact-bucket path must replace the window batch: the batch re-fetches a whole window
-// per symbol and is what starved the cold pipeline.
+// A contiguous block larger than the threshold must become ONE window batch (paginated),
+// not thousands of per-bucket REST calls. Small holes keep the exact targeted repair.
+func TestColdCompleteness_HybridBatchForLargeContiguousGap(t *testing.T) {
+	tfReg := candle.NewTimeframeRegistry([]string{"5m"})
+	lister := &fakeLister{symbols: []redisstore.SymbolInfo{
+		{Exchange: "binance", MarketType: "future", Symbol: "BTC/USDT"},
+		{Exchange: "binance", MarketType: "future", Symbol: "BIG/USDT"},
+	}}
+	big := make([]candle.GapBucket, 0, 200)
+	const base = int64(1796800000000)
+	for i := int64(0); i < 200; i++ {
+		big = append(big, candle.GapBucket{Symbol: "BIG/USDT", Timestamp: base + i*300_000})
+	}
+	big = append(big, candle.GapBucket{Symbol: "BTC/USDT", Timestamp: base}, candle.GapBucket{Symbol: "BTC/USDT", Timestamp: base + 300_000})
+	scanner := &fakeBucketScanner{
+		fakeScanner: &fakeScanner{missing: 202, gaps: 2, present: 2, gapSymbols: []string{"BTC/USDT", "BIG/USDT"}},
+		buckets:     map[string][]candle.GapBucket{"5m": big},
+	}
+	m := NewColdCompletenessMonitor(scanner, lister, tfReg, time.Minute)
+	enq := &fakeTargetedEnqueuer{}
+	m.SetGapEnqueuer(enq)
+	m.now = func() time.Time { return time.Date(2026, 12, 10, 7, 0, 0, 0, time.UTC) }
+
+	if err := m.scanOnce(context.Background()); err != nil {
+		t.Fatalf("scanOnce: %v", err)
+	}
+	if len(enq.targeted) != 2 {
+		t.Fatalf("targeted repairs=%d, want the 2 BTC buckets only: %+v", len(enq.targeted), enq.targeted)
+	}
+	if len(enq.calls) != 1 {
+		t.Fatalf("window batches=%d, want exactly 1 for the large block: %+v", len(enq.calls), enq.calls)
+	}
+	call := enq.calls[0]
+	if len(call.symbols) != 1 || call.symbols[0] != "BIG/USDT" {
+		t.Fatalf("batch symbols=%v, want [BIG/USDT]", call.symbols)
+	}
+	if !call.from.Equal(time.UnixMilli(base)) || !call.to.Equal(time.UnixMilli(base+200*300_000)) {
+		t.Fatalf("batch window=[%v,%v], want [%v,%v]", call.from, call.to, time.UnixMilli(base), time.UnixMilli(base+200*300_000))
+	}
+}
+
 func TestColdCompleteness_PrefersExactBucketsOverWindowBatch(t *testing.T) {
 	tfReg := candle.NewTimeframeRegistry([]string{"5m"})
 	lister := &fakeLister{symbols: []redisstore.SymbolInfo{
