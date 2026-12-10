@@ -3,6 +3,7 @@ package collector
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/marxms/go-whale/internal/candle"
@@ -38,12 +39,17 @@ import (
 // license to ask in production. A timeframe no source serves for any quantity is refused LOUDLY
 // at startup, not silently here.
 
-// DurableTimeframes returns, in the order the product registers them, the timeframes with a
-// durable tier.
+// DurableTimeframes returns, in COARSEST-FIRST order, the timeframes with a durable tier.
 //
 // `registered` is `candle_engine.timeframes` — the product registry — and is the only parameter
 // because the other half of the intersection is a property of the binary, not of the
 // configuration: who serves what is provider measurement, declared in `sourcePeriodSupport`.
+//
+// THE ORDER IS LOAD-BEARING. The collection cycle plans one seeding pass per timeframe and the
+// admission floor makes a full cycle take hours (~182 batches × 90 s). With the registry's
+// order the daily seed was the LAST one, so the analyzer's daily watermark stayed days behind
+// and latched `indicator_stale` for the whole cycle. Coarsest first puts the frame the health
+// signal depends on in the first minutes; the short frames follow and are served live meanwhile.
 func DurableTimeframes(registered []string) []string {
 	out := make([]string, 0, len(registered))
 	for _, timeframe := range registered {
@@ -51,6 +57,14 @@ func DurableTimeframes(registered []string) []string {
 			out = append(out, timeframe)
 		}
 	}
+	sort.SliceStable(out, func(i, j int) bool {
+		left, leftOK := candle.ParseTimeframeMs(out[i])
+		right, rightOK := candle.ParseTimeframeMs(out[j])
+		if !leftOK || !rightOK {
+			return false
+		}
+		return left > right
+	})
 	return out
 }
 
