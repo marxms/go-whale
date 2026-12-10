@@ -1010,16 +1010,16 @@ func (q *Store) ScanGapBuckets(ctx context.Context, exchange, marketType, timefr
 	// `lead` over the cast is the only shape QuestDB accepts: the window function needs a
 	// numeric argument, and the cast yields microseconds. The tail rides in the same result
 	// as the one-bucket interval [MAX, lastClosed+tf) so both need the same expansion.
-	query := `select symbol, gap_from, next_ts from (` +
-		`select symbol, cast(timestamp as long) as gap_from, ` +
-		`lead(cast(timestamp as long), 1) over (partition by symbol order by timestamp) as next_ts ` +
-		`from ` + q.tableName + ` where exchange=$1 and market_type=$2 and timeframe=$3 and timestamp >= $4` +
-		`) where next_ts - gap_from > $5 ` +
-		`union all ` +
-		`select symbol, cast(max(timestamp) as long) as gap_from, $6 as next_ts ` +
-		`from ` + q.tableName + ` where exchange=$1 and market_type=$2 and timeframe=$3 and timestamp >= $4 ` +
-		`group by symbol`
-	rows, err := q.pgPool.Query(ctx, query, exchange, marketType, timeframe, from, tfMicros, (lastClosedMs+tfMs)*1000)
+	query := fmt.Sprintf(`select symbol, gap_from, next_ts from (`+
+		`select symbol, cast(timestamp as long) as gap_from, `+
+		`lead(cast(timestamp as long), 1) over (partition by symbol order by timestamp) as next_ts `+
+		`from %s where exchange=$1 and market_type=$2 and timeframe=$3 and timestamp >= $4`+
+		`) where next_ts - gap_from > %d `+
+		`union all `+
+		`select symbol, cast(max(timestamp) as long) as gap_from, %d as next_ts `+
+		`from %s where exchange=$1 and market_type=$2 and timeframe=$3 and timestamp >= $4 `+
+		`group by symbol`, q.tableName, tfMicros, (lastClosedMs+tfMs)*1000, q.tableName)
+	rows, err := q.pgPool.Query(ctx, query, exchange, marketType, timeframe, from)
 	if err != nil {
 		q.errCount.Add(1)
 		return nil, fmt.Errorf("questdb gap bucket scan: %w", err)
