@@ -52,8 +52,11 @@ type ColdCompletenessMonitor struct {
 }
 
 // ColdGapEnqueueWindow bounds the backfill a detected interior gap triggers. It covers
-// the windows the chart and the analyzer serve, not the whole retention.
-const ColdGapEnqueueWindow = 7 * 24 * time.Hour
+// the windows the chart and the analyzer serve, not the whole retention. Fourteen days, not
+// seven: a symbol whose cold head stopped eight days ago and resumed with the live feed has
+// its hole STARTING before a seven-day window, so the window opened inside the hole and the
+// scan saw nothing while the chart showed the gap (measured on BAND).
+const ColdGapEnqueueWindow = 14 * 24 * time.Hour
 
 // ColdGapEnqueueCooldown keeps one persistent gap from re-enqueuing the scope on every
 // scan while the repair is still running.
@@ -196,7 +199,9 @@ func (m *ColdCompletenessMonitor) scanOnce(ctx context.Context) error {
 					"lookback", candle.CompletenessLookback)
 			}
 		}
-		if scopeMissing > 0 && len(gapSymbols) > 0 && !m.enqueueExactGaps(ctx, scope, activeByScope[scope]) {
+		// The exact scan runs even when the aggregate reports nothing: a hole that begins
+		// before the metric window is invisible to that window but is a real chart gap.
+		if !m.enqueueExactGaps(ctx, scope, activeByScope[scope]) {
 			m.enqueueGapBackfill(scope, scopeMissing, gapSymbols)
 		}
 	}
