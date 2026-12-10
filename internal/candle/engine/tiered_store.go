@@ -235,16 +235,21 @@ func (ts *TieredStore) FoldSeedBatch(exchange, marketType, symbol, timeframe str
 }
 
 // PersistSeedBatch writes an already-folded batch to the durable tiers. They deliberately get
-// different slices: cold gets the merged view, because ILP has no NULL and a kline without taker
-// data would replace a measured pair with 0/0; Redis gets the raw batch, which already protects
-// the pair itself. Handing the union to Redis would forge authority: it carries the batch's
-// rest_total label over values reconstructed locally.
+// different slices: cold gets the RAW batch (protected against the stored taker pair), because
+// ILP has no NULL and a kline without taker data would replace a measured pair with 0/0; Redis
+// gets the raw batch, which already protects the pair itself. Handing the union to Redis would
+// forge authority: it carries the batch's rest_total label over values reconstructed locally.
+//
+// THE COLD TIER CANNOT RECEIVE THE FOLDED VIEW: the fold returns at most the engine ring's
+// capacity (800 in production), so a 2,000-bucket seed or a multi-day repair wrote only 800 and
+// left the rest of the block forever. The raw batch is the full history; protectSeedTaker gives
+// it the stored taker pair where the incoming has none.
 func (ts *TieredStore) PersistSeedBatch(ctx context.Context, exchange, marketType, symbol, timeframe string, merged, raw []candle.Candle) error {
-	protected, err := ts.protectSeedTaker(ctx, exchange, marketType, symbol, timeframe, merged)
+	protected, err := ts.protectSeedTaker(ctx, exchange, marketType, symbol, timeframe, seedColdView(merged, raw))
 	if err != nil {
 		return err // No degraded replacement reaches either durable tier after a failed read.
 	}
-	repairErr := ts.admitSeedRepairs(ctx, exchange, marketType, symbol, timeframe, protected)
+	repairErr := ts.admitSeedRepairs(ctx, exchange, marketType, symbol, timeframe, merged)
 	// A failed ancestor admission must not suppress the independent hot write.
 	var coldErr error
 	if repairErr == nil {
@@ -357,6 +362,28 @@ func (ts *TieredStore) protectSeedTaker(ctx context.Context, exchange, marketTyp
 	}
 	ts.engine.SeedCandles(exchange, marketType, symbol, timeframe, protected)
 	return protected, nil
+}
+
+// seedColdView is the batch the COLD tier receives: every raw candle, with the folded view's
+// values wherever the ring already holds that bucket. The ring is capacity-bounded, so `merged`
+// alone truncates a long seed; the raw alone misses a resident taker pair the cold has never
+// seen. Per timestamp, each side supplies exactly what it knows.
+func seedColdView(merged, raw []candle.Candle) []candle.Candle {
+	if len(merged) == 0 || len(raw) == 0 {
+		return raw
+	}
+	byTs := make(map[int64]candle.Candle, len(merged))
+	for _, c := range merged {
+		byTs[c.Timestamp] = c
+	}
+	out := make([]candle.Candle, len(raw))
+	copy(out, raw)
+	for i := range out {
+		if c, ok := byTs[out[i].Timestamp]; ok {
+			out[i] = c
+		}
+	}
+	return out
 }
 
 // SeedCandlesBatch folds a historical run into the engine and persists it to the Redis and cold
