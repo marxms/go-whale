@@ -121,7 +121,7 @@ func TestManagerDelayCalculation(t *testing.T) {
 		expectedDelay time.Duration
 	}{
 		{"short gap clamps to min", 1 * time.Second, DefaultMinDelay},
-		{"medium gap uses 80%", 10 * time.Second, 8 * time.Second},
+		{"medium gap uses 80%", 3 * time.Second, 2400 * time.Millisecond},
 		{"long gap clamps to max", 60 * time.Second, DefaultMaxDelay},
 	}
 

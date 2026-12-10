@@ -28,11 +28,16 @@ const (
 	// repair abort after admitting the first candles. The write gets its own, longer budget;
 	// the pipeline still fails fast on its own no-progress guard when the store is dead.
 	DefaultWriteTimeout = 15 * time.Minute
-	DefaultMinDelay     = 2 * time.Second
+	DefaultMinDelay = 2 * time.Second
+	// DefaultMaxDelay is the ceiling of the per-job start delay. It used to be 30s, which
+	// serialized a boot sweep of ~450 jobs into ~22 minutes of workers SLEEPING (measured:
+	// all 10 workers parked in process's delay select), holding the few large-hole batches
+	// behind them. The REST budget is what actually paces the venue; the delay only needs to
+	// avoid a same-instant burst.
 	// TargetedSettleDelay is the wait before fetching a bucket that has just closed, so the
 	// exchange's kline has settled before we adopt it as authoritative.
 	TargetedSettleDelay  = 15 * time.Second
-	DefaultMaxDelay      = 30 * time.Second
+	DefaultMaxDelay      = 5 * time.Second
 	DefaultDelayFraction = 0.8
 	DefaultPromoteBatch  = 128
 	RetryInitialDelay    = 5 * time.Second
