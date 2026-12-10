@@ -468,6 +468,21 @@ func countVerifiedResubscribe(ledger *health.Ledger, symbols []string, resubAtMs
 	return verified, len(symbols) - verified
 }
 
+// silentResubscribeSymbols names the resubscribed symbols that have not delivered since
+// resubAtMs. Pure so the selection is testable without the streaming stack.
+func silentResubscribeSymbols(ledger *health.Ledger, symbols []string, resubAtMs int64) []string {
+	if ledger == nil {
+		return nil
+	}
+	out := make([]string, 0, len(symbols))
+	for _, sym := range symbols {
+		if last, ok := ledger.LastSeen(sym); !ok || last < resubAtMs {
+			out = append(out, sym)
+		}
+	}
+	return out
+}
+
 // scheduleResubscribeVerification waits one verification window, then counts how many
 // resubscribed symbols actually delivered data. The unverified remainder — attached but
 // silent — is surfaced via resubscribe_unverified_total, exposing a
@@ -492,6 +507,25 @@ func (c *SDKClient) scheduleResubscribeVerification(connCtx context.Context, sym
 				"symbols", len(symbols),
 				"window", resubscribeVerifyWindow,
 				"unverified", unverified)
+			// REVALIDATE THE SILENT REMAINDER. Surfacing the count was not enough: the
+			// attached-but-silent streams stayed silent forever, and their symbols' cold
+			// heads grew a live lag the REST repair could not close (measured: MOODENG and
+			// 1000SATS, 38+ minutes). Connection.Subscribe always emits a SUBSCRIBE frame
+			// (no dedupe), so re-sending it is a real re-attempt, not a no-op.
+			const revalidateMax = 200
+			silent := silentResubscribeSymbols(c.ledger, symbols, resubAtMs)
+			if len(silent) > revalidateMax {
+				silent = silent[:revalidateMax]
+			}
+			resent := 0
+			for _, symbol := range silent {
+				if err := c.Subscribe(connCtx, symbol); err != nil {
+					break
+				}
+				resent++
+			}
+			logger.OrDiscard(c.log).Info("binance sdk: silent streams revalidated",
+				"resent", resent, "silent", len(silent))
 		} else {
 			logger.OrDiscard(c.log).Info("binance sdk: resubscribe verified",
 				"symbols", len(symbols))
