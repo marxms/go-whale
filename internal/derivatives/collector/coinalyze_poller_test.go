@@ -872,6 +872,7 @@ func TestCoinalyzePoller_WithNoIntervalTheRateTravelsAndNothingIsNormalized(t *t
 type ledgerDuplo struct {
 	mu       sync.Mutex
 	oldest   map[string]map[string]time.Time // timeframe → internal symbol → oldest
+	latest   map[string]map[string]time.Time // timeframe → internal symbol → newest
 	err      error
 	consulta []string
 }
@@ -886,6 +887,26 @@ func (l *ledgerDuplo) OldestDerivativesBySymbol(
 		return nil, l.err
 	}
 	return l.oldest[timeframe], nil
+}
+
+func (l *ledgerDuplo) LatestDerivativesBySymbol(
+	_ context.Context, _, _, _, timeframe string,
+) (map[string]time.Time, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.err != nil {
+		return nil, l.err
+	}
+	if l.latest != nil {
+		return l.latest[timeframe], nil
+	}
+	// Default: every symbol with depth was also seen recently — the pre-fix behaviour, so
+	// the depth cases keep their meaning. The stale-head case sets `latest` explicitly.
+	out := make(map[string]time.Time)
+	for sym := range l.oldest[timeframe] {
+		out[sym] = time.Unix(1<<40, 0).UTC()
+	}
+	return out, nil
 }
 
 func (l *ledgerDuplo) consultados() []string {
