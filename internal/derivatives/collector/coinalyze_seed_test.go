@@ -497,3 +497,20 @@ func TestPlanCycle_SeedsBeforeTails(t *testing.T) {
 		}
 	}
 }
+
+// TestPlanCycle_TailsRunFinestFirst pins the freshness order of the tails: the 5m leads (front),
+// then 15m/30m before the coarser frames. Coarsest-first tails left the 15m at the end of a
+// 4.4h cycle — a 9h lag mid-cycle.
+func TestPlanCycle_TailsRunFinestFirst(t *testing.T) {
+	poller, _, _, _, _ := newCoinalyzeHarness(t, []string{"1d", "4h", "15m"}, nil)
+	plan := poller.planCycle(time.Now(), nil, []string{"FRESH"})
+	if len(plan) < 3 {
+		t.Fatalf("plan has %d units", len(plan))
+	}
+	if plan[0].timeframe != "15m" || plan[0].seeding {
+		t.Fatalf("first = %s seeding=%v, want the 15m tail", plan[0].timeframe, plan[0].seeding)
+	}
+	if plan[1].timeframe != "4h" || plan[2].timeframe != "1d" {
+		t.Fatalf("tail order = %s,%s, want 4h,1d after the finest", plan[1].timeframe, plan[2].timeframe)
+	}
+}

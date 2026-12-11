@@ -562,6 +562,18 @@ func (p *CoinalyzePoller) planCycle(to time.Time, semear, cauda []string) []coin
 			}
 		}
 	}
+	// THE TAILS RUN FINEST-FIRST, the seeds coarsest-first. Both orders are deliberate: the
+	// seeds exist for the coarsest frame's health (1d first), while a tail is freshness and the
+	// short frames are the ones a chart or a signal reads. Coarsest-first tails left the 15m
+	// at the end of a 4.4h cycle — measured, a 9h lag mid-cycle against the accepted 4.4h.
+	sort.SliceStable(plan, func(i, j int) bool {
+		left, leftOK := candle.ParseTimeframeMs(plan[i].timeframe)
+		right, rightOK := candle.ParseTimeframeMs(plan[j].timeframe)
+		if !leftOK || !rightOK {
+			return false
+		}
+		return left < right
+	})
 	return append(front, append(seeds, plan...)...)
 }
 
