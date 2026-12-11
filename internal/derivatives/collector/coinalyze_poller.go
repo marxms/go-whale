@@ -502,7 +502,7 @@ func reportCoinalyzePace(log *slog.Logger, batches int, cycle, admission time.Du
 // pace needs the batch count before the first one. It drops unsupported timeframes, separates
 // the window groups and slices each into batches in emission order.
 func (p *CoinalyzePoller) planCycle(to time.Time, semear, cauda []string) []coinalyzeAdmissionUnit {
-	var plan, front []coinalyzeAdmissionUnit
+	var plan, front, seeds []coinalyzeAdmissionUnit
 	// THE FINEST TAIL GOES FIRST. The cycle is ~182 batches at the provider's floor, so the
 	// LAST timeframe's tail is written hours after the cycle starts. With 5m last (the
 	// coarsest-first seed order), the durable 5m derivatives sat hours behind and the
@@ -547,15 +547,22 @@ func (p *CoinalyzePoller) planCycle(to time.Time, semear, cauda []string) []coin
 					symbols:   batch,
 					seeding:   grupo.seeding,
 				}
-				if len(p.timeframes) > 1 && !grupo.seeding && timeframe == finest {
+				switch {
+				case grupo.seeding:
+					// SEEDS BEFORE TAILS. A stale-head symbol re-enters the deep pass
+					// (2,000 points); interleaved with 25 tail batches per timeframe it
+					// waited hours. The seeds are one batch per timeframe — a few minutes —
+					// and closing the deep hole is the whole point of the re-seed.
+					seeds = append(seeds, unit)
+				case len(p.timeframes) > 1 && timeframe == finest:
 					front = append(front, unit)
-				} else {
+				default:
 					plan = append(plan, unit)
 				}
 			}
 		}
 	}
-	return append(front, plan...)
+	return append(front, append(seeds, plan...)...)
 }
 
 // finestMs is the bucket size of a timeframe, 0 when unparseable.
