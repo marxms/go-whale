@@ -160,14 +160,15 @@ func (a *App) sampleFleetLivenessFromConfig(ctx context.Context, provider recove
 	)
 }
 
-// klineReconnectExhaustedProbe reports whether the bounded redial gave up. A feed that stopped
-// retrying has no candle producer, so the health verdict must not read it as merely quiet.
+// klineReconnectExhaustedProbe reports whether automatic redial gave up. It no longer can: each
+// partition is retried for the life of the process, so the probe stays false. The health contract
+// is kept so a consumer built around the former terminal state still receives a verdict.
 func (a *App) klineReconnectExhaustedProbe() (bool, bool) {
-	feed, scope, exhausted := a.klineHealthState()
+	feed, scope := a.klineHealthState()
 	if feed == nil && scope == "" {
 		return false, false
 	}
-	return exhausted, true
+	return false, true
 }
 
 // silentPartitionVerdict reports the ONE silent partition whose symbols exceed the declared
@@ -175,7 +176,7 @@ func (a *App) klineReconnectExhaustedProbe() (bool, bool) {
 // no sister is fresh (or when every partition is silent), so this verdict only ever names a
 // scoped fault with a live sibling to compare against.
 func (a *App) silentPartitionVerdict(fleet int) (health.SilentPartitionReport, bool) {
-	feed, scope, _ := a.klineHealthState()
+	feed, scope := a.klineHealthState()
 	if fleet <= 0 || scope == "" {
 		return health.SilentPartitionReport{}, false
 	}
@@ -209,7 +210,7 @@ func (a *App) silentPartitionVerdict(fleet int) (health.SilentPartitionReport, b
 // read through an optional interface so a test double or a non-partitioned feed reports
 // "not configured" instead of pretending a partition exists.
 func (a *App) partitionHealth() ([]health.PartitionHealth, bool) {
-	feed, _, _ := a.klineHealthState()
+	feed, _ := a.klineHealthState()
 	provider, ok := feed.(interface {
 		PartitionStats() []binancesdk.PartitionStat
 	})
@@ -233,6 +234,8 @@ func (a *App) partitionHealth() ([]health.PartitionHealth, bool) {
 			LastCloseDialAgeMs:   stat.LastCloseDialAge.Milliseconds(),
 			LastCloseStreams:     stat.LastCloseStreams,
 			LastCloseSisterAgeMs: stat.LastCloseSisterAge.Milliseconds(),
+			HandlerP99BucketMs:   stat.HandlerP99BucketMs,
+			PongRTTP99Ms:         stat.PongRTTP99Ms,
 		})
 	}
 	return out, true

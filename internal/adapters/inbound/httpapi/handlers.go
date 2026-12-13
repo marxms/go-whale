@@ -66,7 +66,16 @@ type Handler struct {
 	// brackets serves the tier-1 maintenance margin rate per symbol. Nil when no bracket
 	// source is wired.
 	brackets MarginBracketProvider
-	log      *slog.Logger
+	// recoveryMarks and pendingRepairs are the read sources of the sparse recovery
+	// projection. Both nil leaves /api/recovery/projection unmounted.
+	recoveryMarks  RecoveryMarkSource
+	pendingRepairs PendingRepairSource
+	// reproofEngine and reproofEnqueuer back the operator re-proof route. Either nil answers 503
+	// (not 404): an operator must be able to distinguish "not wired" from a wrong path.
+	reproofEngine   ReproofEngine
+	reproofEnqueuer ReproofEnqueuer
+	reproofInline   ReproofInlineRunner
+	log             *slog.Logger
 }
 
 // tier1RatesFor returns the tier-1 maintenance margin rate for exactly the symbols this

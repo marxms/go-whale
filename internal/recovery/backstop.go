@@ -21,6 +21,15 @@ import (
 // collapses from ~4000 REST calls/cycle to ~0 in steady state.
 const PeriodicBackstopInterval = 30 * time.Minute
 
+// BackstopMaxWindow caps how far back one periodic pass may heal. The pass exists to
+// close a persisted gap, not to re-download the series; deep history is the seed's job.
+const BackstopMaxWindow = 7 * 24 * time.Hour
+
+// BackstopFirstPassDelay gives the boot seed and the subscriptions a head start before
+// the first reconciliation pass. Without an early pass, a restart inherits a persisted
+// gap and waits a full interval before anything tries to heal it.
+const BackstopFirstPassDelay = 2 * time.Minute
+
 // StalenessIntervals is the number of fastest-timeframe intervals a symbol's most
 // recent PERSISTED candle may lag before the periodic backstop treats it as stale.
 // It must exceed one interval: a healthy symbol naturally lags ~1–2 intervals (the
@@ -94,29 +103,55 @@ func (b *Backstop) ReconcileOnce(
 
 		prefix := scope.ExchangeID + ":" + internalMarketType + ":"
 		stale := make([]string, 0, len(subs))
+		var earliestMs int64
 		for _, key := range subs {
 			if !strings.HasPrefix(key, prefix) {
 				continue
 			}
 			sym := strings.TrimPrefix(key, prefix)
-			if IsStale(ctx, b.Provider, scope.ExchangeID, internalMarketType, sym, fastestTF, haveTF, nowMs, staleLagMs) {
-				stale = append(stale, sym)
+			latestMs, have := int64(0), false
+			if b.Provider != nil && haveTF {
+				latestMs, have = b.Provider.GetLatestTimestamp(ctx, scope.ExchangeID, internalMarketType, market.NormalizeSymbol(sym), fastestTF)
+			}
+			if !IsStaleWatermark(latestMs, have, nowMs, staleLagMs) {
+				continue
+			}
+			stale = append(stale, sym)
+			if have && latestMs > 0 && (earliestMs == 0 || latestMs < earliestMs) {
+				earliestMs = latestMs
 			}
 		}
 		if len(stale) == 0 {
 			continue
 		}
 
+		// The window is the gap the symbols ACTUALLY have, not the tick interval. A
+		// pass every 30 minutes that asks for [now-30m, now] can never heal a 2h hole;
+		// it heals the last 30 minutes forever. The persisted latest timestamp is the
+		// honest lower bound, capped so a very old series does not turn this path into
+		// a deep-history download (that is the seed's job).
+		from := now.Add(-window)
+		if earliestMs > 0 {
+			persisted := time.UnixMilli(earliestMs)
+			if persisted.Before(from) {
+				from = persisted
+			}
+		}
+		if now.Sub(from) > BackstopMaxWindow {
+			from = now.Add(-BackstopMaxWindow)
+		}
+
 		// EnqueueBatch keys on the raw config market type; the worker normalises it
 		// via market.FromConfig when re-deriving the gap. Scope.MarketType is already
 		// the canonical internal type, which is what the worker keys on.
-		b.Orchestrator.EnqueueBatch(scope.ExchangeID, internalMarketType, stale, now.Add(-window), now)
+		b.Orchestrator.EnqueueBatch(scope.ExchangeID, internalMarketType, stale, from, now)
 		scopesReconciled++
 		logger.OrDiscard(b.log).Info("periodic gap reconciliation: enqueued stale symbols",
 			"symbols", len(stale),
 			"exchange", scope.ExchangeID,
 			"market_type", internalMarketType,
-			"window", window)
+			"window", window,
+			"from", from)
 
 		if scopeHadDisconnect == nil || !scopeHadDisconnect(scope.ExchangeID, internalMarketType) {
 			b.Metrics.IncPeriodicBackstopEnqueue(scope.ExchangeID, internalMarketType)

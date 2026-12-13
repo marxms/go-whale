@@ -8,13 +8,17 @@ package binancews
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -28,6 +32,23 @@ const (
 	readLimit       = 64 * 1024 * 1024
 	handshakeWait   = 45 * time.Second
 	writeWait       = 10 * time.Second
+	// dialWait bounds the TCP connect of a socket without pinned edges. Gorilla's default
+	// dialer is net.Dial with NO timeout, so a blackholed edge can stall the dial for the
+	// kernel's SYN retries (~2 min) — measured 2026-11-24: the kline watchdog was delayed
+	// 89 s behind a dial like this. The pinned path already bounds each edge.
+	dialWait = 10 * time.Second
+	// defaultPingInterval is how often the CLIENT pings the venue. Binance documents no
+	// client-side heartbeat for futures; without one a half-open socket is only noticed by
+	// the venue's own 3-minute ping (or not at all when the FIN is lost).
+	defaultPingInterval = 30 * time.Second
+	// defaultPongWait is the deadline for the pong of one of OUR pings. A peer that does not
+	// answer in this window is closed and counted as a pong error.
+	defaultPongWait = 10 * time.Second
+	// defaultReadIdle is the longest the transport allows a socket to stay silent. It is a
+	// cap, not a policy: a venue allowance longer than this still loses to the client
+	// heartbeat, and a shorter configured idle keeps its stricter value.
+	defaultReadIdle     = 75 * time.Second
+	tlsSessionCacheSize = 32
 )
 
 const defaultRenewalInterval = 23 * time.Hour
@@ -37,6 +58,11 @@ var (
 	ErrClosed          = errors.New("binancews: connection closed")
 	ErrNotConnected    = errors.New("binancews: connection not established")
 	ErrHandlerRequired = errors.New("binancews: handler required")
+	// ErrPongTimeout names a peer that did not answer our ping within the pong deadline.
+	ErrPongTimeout = errors.New("binancews: pong timeout")
+	// ErrEdgeBanned means every dial candidate for the target is inside the edge breaker's
+	// 5-minute ban. Redialing none of them is the point.
+	ErrEdgeBanned = errors.New("binancews: every edge is temporarily banned")
 )
 
 // WHO closed the socket decides what the close MEANS. A renewal or an explicit shutdown is ours;
@@ -45,6 +71,9 @@ const (
 	InitiatorRemote        = "remote"
 	InitiatorLocalShutdown = "local_shutdown"
 	InitiatorLocalRenewal  = "local_renewal"
+	// InitiatorLocalHeartbeat is a close WE decided on because the peer stopped answering our
+	// ping. It is evidence about the edge, unlike a local renewal.
+	InitiatorLocalHeartbeat = "local_heartbeat"
 )
 
 // CloseEvidence is what the transport retained about why a connection ended. Code is zero when the
@@ -63,6 +92,20 @@ type CloseEvidence struct {
 	// SisterLastFrameAge is stamped by the partitioned owner: the age of the freshest sibling
 	// partition's last frame. Zero means no sister (or none observed).
 	SisterLastFrameAge time.Duration
+	// Component names the owner of this socket ("trade", "kline", "spot"). A close is only
+	// attributable when the log says which transport lost it.
+	Component string
+	// RemoteAddr is the peer address the socket was actually dialed to (IP:port), so a close
+	// can be assigned to an edge without a packet capture.
+	RemoteAddr string
+	// LastFrameAge is how long THIS socket had been silent when it ended. It separates a peer
+	// close on a live stream from a half-open socket the read deadline caught.
+	LastFrameAge time.Duration
+	// Pings and PongErrors count venue pings answered and pong writes that failed. A silent
+	// socket with pong errors names the write path; a silent socket with zero pings names the
+	// read path.
+	Pings      int64
+	PongErrors int64
 }
 
 // Handler receives the `data` object of one combined-stream frame. It runs on
@@ -93,15 +136,47 @@ type Connection struct {
 	// for market-class streams.
 	route string
 
-	// readIdle bounds one silent read. Zero means the venue documents no idle
-	// deadline; the transport must not invent one.
+	// readIdle bounds one silent read. Zero uses the transport's 75 s bound; a positive value
+	// is honored only when stricter than that bound.
 	readIdle time.Duration
+
+	// pingInterval/pongWait drive the client heartbeat. Zero uses the defaults (30 s / 10 s).
+	pingInterval time.Duration
+	pongWait     time.Duration
+	// awaitingPong is set when a ping is sent and cleared when its pong arrives. It gates the
+	// idle deadline extension: data arriving while a pong is outstanding must not postpone the
+	// pong bound. The deadline itself is owned by pongTimer, not by the read deadline.
+	awaitingPong atomic.Bool
+	// pongMu serializes the pong timer against its handler and its own callback. pongGen makes
+	// a timer that already fired unable to decide for a newer ping.
+	pongMu    sync.Mutex
+	pongTimer *time.Timer
+	pongGen   uint64
+	// pingSentAt is when the outstanding ping was ARMED. The pong handler turns it into the round
+	// trip the health report reads. Guarded by pongMu.
+	pingSentAt time.Time
+
+	// handlerLatency is the data-handler p99 bucket evidence; the control frames never touch it.
+	handlerLatency handlerHistogram
+	// pongRTT keeps the newest pong round trips, one per heartbeat.
+	pongRTT pongRTTRing
+
+	// edgeBreaker, when set, removes a flapping peer IP from the dial rotation and records
+	// short-lived closes. onEdgeBan reports each newly armed breaker to the owner's metric.
+	edgeBreaker *EdgeBreaker
+	onEdgeBan   func()
 
 	// RenewalInterval closes this connection after the configured lifetime. A
 	// non-positive value disables scheduled renewal.
 	RenewalInterval time.Duration
 
 	dialer *websocket.Dialer
+
+	// pinnedEdges are optional host:port endpoints tried before the venue's
+	// DNS. A resolver answer that lands on a flapping edge would otherwise pin
+	// every reconnect to it. Empty means plain DNS.
+	pinnedEdges []string
+	edgeCursor  atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -124,6 +199,14 @@ type Connection struct {
 	// streams is the number of streams the connection carried, fixed at Connect.
 	streams atomic.Int32
 
+	// component names the owner of this socket; it is retained in the close evidence.
+	component string
+	// remoteAddr is the peer actually dialed (IP:port), retained at Connect.
+	remoteAddr atomic.Value // string
+	// pings/pongErrors count venue pings and failed pong writes for the close evidence.
+	pings      atomic.Int64
+	pongErrors atomic.Int64
+
 	done  chan struct{}
 	errCh chan error
 	wg    sync.WaitGroup
@@ -140,9 +223,40 @@ type Connection struct {
 // Option adjusts a connection before it dials.
 type Option func(*Connection)
 
-// WithReadIdle sets the documented idle read deadline. Zero disables it.
+// WithReadIdle sets the idle read deadline. Zero uses the transport's 75 s bound; a longer
+// venue allowance is capped by that bound so the client heartbeat always has the final say.
 func WithReadIdle(idle time.Duration) Option {
 	return func(c *Connection) { c.readIdle = idle }
+}
+
+// WithHeartbeat overrides the client ping cadence and the pong deadline. Zero values keep the
+// defaults. Exposed for tests and for venues with a different documented cadence.
+func WithHeartbeat(ping, pongWait time.Duration) Option {
+	return func(c *Connection) {
+		if ping > 0 {
+			c.pingInterval = ping
+		}
+		if pongWait > 0 {
+			c.pongWait = pongWait
+		}
+	}
+}
+
+// WithEdgeBreaker shares a per-IP circuit breaker with this connection. Every connection of a
+// client should receive the same instance so a flapping edge is skipped by the whole fleet.
+func WithEdgeBreaker(breaker *EdgeBreaker) Option {
+	return func(c *Connection) { c.edgeBreaker = breaker }
+}
+
+// WithEdgeBanObserver reports each newly armed edge ban (not each skipped dial), keeping the
+// metric low-cardinality: no IP label is ever attached.
+func WithEdgeBanObserver(observe func()) Option {
+	return func(c *Connection) { c.onEdgeBan = observe }
+}
+
+// WithComponent labels the socket's owner so a close is attributable by transport.
+func WithComponent(name string) Option {
+	return func(c *Connection) { c.component = strings.TrimSpace(name) }
 }
 
 // WithRoute selects the venue's stream-class prefix, such as /market for kline
@@ -158,6 +272,20 @@ func WithRoute(route string) Option {
 	}
 }
 
+// WithPinnedEdges pins the TCP dial to these host:port endpoints, in rotation,
+// before falling back to the URL host. The TLS SNI and Host header remain the
+// URL's, so the venue's certificate still matches.
+func WithPinnedEdges(edges []string) Option {
+	return func(c *Connection) {
+		c.pinnedEdges = c.pinnedEdges[:0]
+		for _, edge := range edges {
+			if edge = strings.TrimSpace(edge); edge != "" {
+				c.pinnedEdges = append(c.pinnedEdges, edge)
+			}
+		}
+	}
+}
+
 // NewConnection creates one combined-stream connection; Connect dials it and installs handlers.
 func NewConnection(id int, baseURL string, opts ...Option) *Connection {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -169,6 +297,10 @@ func NewConnection(id int, baseURL string, opts ...Option) *Connection {
 			ReadBufferSize:   ReadBufferSize,
 			WriteBufferSize:  WriteBufferSize,
 			HandshakeTimeout: handshakeWait,
+			TLSClientConfig: &tls.Config{
+				MinVersion:         tls.VersionTLS12,
+				ClientSessionCache: tls.NewLRUClientSessionCache(tlsSessionCacheSize),
+			},
 		},
 		ctx:      ctx,
 		cancel:   cancel,
@@ -179,15 +311,83 @@ func NewConnection(id int, baseURL string, opts ...Option) *Connection {
 	for _, opt := range opts {
 		opt(conn)
 	}
+	// The dial is always owned by the connection: it bounds the TCP connect, applies the
+	// keepalive policy and filters banned edges. It is not conditional on pinned edges.
+	conn.dialer.NetDialContext = conn.dialContext
 	return conn
 }
 
 // extendReadDeadline pushes the idle deadline forward when one is configured.
 func (c *Connection) extendReadDeadline(conn *websocket.Conn) {
-	if c.readIdle <= 0 {
-		return
+	_ = conn.SetReadDeadline(time.Now().Add(c.effectiveReadIdle()))
+}
+
+// stopPongTimer cancels the outstanding pong deadline and disarms the flag. The idle deadline
+// is untouched: the two bounds are independent by construction.
+func (c *Connection) stopPongTimer() {
+	c.pongMu.Lock()
+	if c.pongTimer != nil {
+		c.pongTimer.Stop()
+		c.pongTimer = nil
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(c.readIdle))
+	c.awaitingPong.Store(false)
+	c.pingSentAt = time.Time{}
+	c.pongMu.Unlock()
+}
+
+// armPongTimer starts the pong deadline for the ping about to be written. Arm BEFORE the write:
+// a fast pong must be able to cancel this deadline instead of racing a re-arm that outlives it.
+func (c *Connection) armPongTimer(wait time.Duration) {
+	c.pongMu.Lock()
+	defer c.pongMu.Unlock()
+	if c.pongTimer != nil {
+		c.pongTimer.Stop()
+	}
+	c.pongGen++
+	gen := c.pongGen
+	c.awaitingPong.Store(true)
+	c.pingSentAt = time.Now()
+	c.pongTimer = time.AfterFunc(wait, func() {
+		c.pongMu.Lock()
+		stale := c.pongGen != gen || !c.awaitingPong.Load()
+		if !stale {
+			// Consume the deadline here so the read loop cannot count it twice.
+			c.awaitingPong.Store(false)
+		}
+		c.pongMu.Unlock()
+		if stale {
+			return
+		}
+		c.pongErrors.Add(1)
+		c.stopWith(InitiatorLocalHeartbeat, fmt.Errorf("%w: no pong within %s", ErrPongTimeout, wait))
+	})
+}
+
+// effectiveReadIdle resolves the configured idle deadline against the transport bound.
+func (c *Connection) effectiveReadIdle() time.Duration {
+	if c.readIdle <= 0 || c.readIdle > defaultReadIdle {
+		return defaultReadIdle
+	}
+	return c.readIdle
+}
+
+// newSocketDialer is the single TCP dial policy for every connection: a bounded connect and a
+// keepalive that detects a blackholed peer in ~30 s instead of the kernel default (~2 h).
+func newSocketDialer() *net.Dialer {
+	return &net.Dialer{
+		Timeout: dialWait,
+		KeepAliveConfig: net.KeepAliveConfig{
+			Enable:   true,
+			Idle:     15 * time.Second,
+			Interval: 5 * time.Second,
+			Count:    3,
+		},
+		// TCP_USER_TIMEOUT bounds the kernel's retransmit window on Linux. The hook runs after
+		// connect and before any write; a non-Linux build keeps the same dialer with a no-op.
+		Control: func(_, _ string, raw syscall.RawConn) error {
+			return applyTCPUserTimeout(raw)
+		},
+	}
 }
 
 // closeHandshakeResponse releases the HTTP response that gorilla returns with every
@@ -197,6 +397,97 @@ func closeHandshakeResponse(resp *http.Response) {
 	if resp != nil && resp.Body != nil {
 		_ = resp.Body.Close()
 	}
+}
+
+// dialContext resolves and rotates the candidate addresses, filters banned edges, and dials
+// each with the bounded/keepalive policy. Pinned edges are tried first; the URL host's DNS
+// answers follow, so a dead or banned pin never disables the connection. The rotation starts at
+// the connection id so partitions fan out instead of all taking the first address.
+func (c *Connection) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	targets := c.dialTargets(ctx, addr)
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("%w: %s", ErrEdgeBanned, addr)
+	}
+	start := 0
+	if c.ID != 0 {
+		start = c.ID % len(targets)
+	}
+	offset := int(c.edgeCursor.Add(1) - 1)
+	dialer := newSocketDialer()
+	var lastErr error
+	for i := 0; i < len(targets); i++ {
+		target := targets[(start+offset+i)%len(targets)]
+		conn, err := dialer.DialContext(ctx, network, target)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+// dialTargets builds the deduplicated candidate list: pinned edges (when configured), then the
+// URL host — as a literal IP or as every DNS answer. Banned addresses are removed AFTER the
+// list is built so rotation never re-admits them.
+func (c *Connection) dialTargets(ctx context.Context, addr string) []string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		// The raw address still goes through the ban filter: returning early here let a
+		// banned edge be redialed whenever the target had no parseable port.
+		return c.filterDialTargets([]string{addr})
+	}
+	targets := make([]string, 0, len(c.pinnedEdges)+4)
+	seen := make(map[string]struct{}, cap(targets))
+	add := func(target string) {
+		if _, exists := seen[target]; exists {
+			return
+		}
+		seen[target] = struct{}{}
+		targets = append(targets, target)
+	}
+
+	for _, edge := range c.pinnedEdges {
+		edgeHost, edgePort, splitErr := net.SplitHostPort(edge)
+		if splitErr != nil {
+			edgeHost, edgePort = edge, port
+		}
+		add(net.JoinHostPort(edgeHost, edgePort))
+	}
+
+	if ip := net.ParseIP(host); ip != nil {
+		add(net.JoinHostPort(host, port))
+	} else if answers, lookupErr := net.DefaultResolver.LookupIPAddr(ctx, host); lookupErr == nil {
+		// Resolve explicitly so rotation happens across ADDRESSES, not just across hosts the
+		// resolver happens to order first. DNS rotation is what makes a ban usable.
+		for _, answer := range answers {
+			add(net.JoinHostPort(answer.String(), port))
+		}
+	} else {
+		// Resolution failed: let the standard dialer report its own error instead of hiding
+		// the address behind a synthetic one.
+		add(addr)
+	}
+	return c.filterDialTargets(targets)
+}
+
+// filterDialTargets removes addresses inside an active edge ban. Returning an empty list is
+// meaningful: the caller refuses to dial rather than redialing the banned edge.
+func (c *Connection) filterDialTargets(targets []string) []string {
+	if c.edgeBreaker == nil || len(targets) == 0 {
+		return targets
+	}
+	kept := targets[:0]
+	for _, target := range targets {
+		host, _, err := net.SplitHostPort(target)
+		if err != nil {
+			host = target
+		}
+		if c.edgeBreaker.Banned(host) {
+			continue
+		}
+		kept = append(kept, target)
+	}
+	return kept
 }
 
 // Connect dials a combined-stream URL and installs every handler before the
@@ -237,10 +528,20 @@ func (c *Connection) Connect(ctx context.Context, handlers map[string]Handler) e
 	conn.SetReadLimit(readLimit)
 	c.extendReadDeadline(conn)
 	conn.SetPingHandler(func(payload string) error {
+		c.pings.Add(1)
 		c.extendReadDeadline(conn)
 		if err := conn.WriteControl(websocket.PongMessage, []byte(payload), time.Now().Add(writeWait)); err != nil {
+			c.pongErrors.Add(1)
 			return err
 		}
+		return nil
+	})
+	conn.SetPongHandler(func(string) error {
+		// Our ping was answered: record the round trip, cancel its OWN deadline and restore the
+		// idle bound. Measurement and disarm share one lock so the timer cannot decide the ping
+		// between them.
+		c.handlePong()
+		c.extendReadDeadline(conn)
 		return nil
 	})
 
@@ -252,6 +553,9 @@ func (c *Connection) Connect(ctx context.Context, handlers map[string]Handler) e
 	}
 	c.conn = conn
 	c.connected.Store(true)
+	if remote := conn.UnderlyingConn().RemoteAddr(); remote != nil {
+		c.remoteAddr.Store(remote.String())
+	}
 	nowMs := time.Now().UnixMilli()
 	c.lastMessageAt.Store(nowMs)
 	c.dialedAtMs.Store(nowMs)
@@ -261,6 +565,11 @@ func (c *Connection) Connect(ctx context.Context, handlers map[string]Handler) e
 
 	c.wg.Add(1)
 	go c.readLoop()
+
+	// The heartbeat is owned by the transport: the venue documents no client-side ping for
+	// futures, and a half-open socket otherwise waits for the venue's own 3-minute window.
+	c.wg.Add(1)
+	go c.heartbeatLoop()
 
 	if c.RenewalInterval > 0 {
 		c.wg.Add(1)
@@ -292,9 +601,17 @@ func joinStreams(streams []string) string {
 		if i > 0 {
 			out += "/"
 		}
-		out += stream
+		out += encodeStreamName(stream)
 	}
 	return out
+}
+
+// encodeStreamName percent-encodes the stream name for the combined-stream query. The
+// venue publishes symbols that are not ASCII (measured 2026-11-24: 币安人生USDT), and a raw
+// UTF-8 request target is not valid; the "@" stays literal because it is the documented
+// symbol/channel separator, and the venue decodes each name after splitting on "/".
+func encodeStreamName(stream string) string {
+	return strings.ReplaceAll(url.QueryEscape(stream), "%40", "@")
 }
 
 // Subscribe registers a handler before asking the venue to add the stream, then
@@ -374,12 +691,61 @@ func (c *Connection) readLoop() {
 	for {
 		_, payload, err := c.conn.ReadMessage()
 		if err != nil {
+			// A pong failure is decided by pongTimer, never by this loop: the idle bound and
+			// the pong bound are separate, so a read timeout here is a silent peer.
 			c.stopWith(InitiatorRemote, fmt.Errorf("binancews: read: %w", err))
 			return
 		}
-		c.extendReadDeadline(c.conn)
+		// Data proves the read path is alive, not that the peer answers our writes. While a
+		// pong is outstanding the 10 s bound must stand, so only the idle deadline is renewed.
+		if !c.awaitingPong.Load() {
+			c.extendReadDeadline(c.conn)
+		}
 		c.lastMessageAt.Store(time.Now().UnixMilli())
 		c.dispatch(payload)
+	}
+}
+
+// heartbeatLoop pings the venue on a fixed cadence and arms an INDEPENDENT pong deadline.
+// The idle deadline alone only proves traffic arrived; the pong timer proves the peer still
+// answers on the path our writes take. Keeping them separate is what stops a busy read path
+// from hiding an unanswered ping until the idle bound.
+func (c *Connection) heartbeatLoop() {
+	defer c.wg.Done()
+	interval := c.pingInterval
+	if interval <= 0 {
+		interval = defaultPingInterval
+	}
+	wait := c.pongWait
+	if wait <= 0 {
+		wait = defaultPongWait
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-ticker.C:
+			// A ping is already outstanding; its timer owns the verdict. Re-arming here would
+			// extend the grace on every tick and never close the peer.
+			if c.awaitingPong.Load() {
+				continue
+			}
+			c.connMu.RLock()
+			conn := c.conn
+			c.connMu.RUnlock()
+			if conn == nil {
+				continue
+			}
+			c.armPongTimer(wait)
+			if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeWait)); err != nil {
+				c.stopPongTimer()
+				c.pongErrors.Add(1)
+				c.stopWith(InitiatorLocalHeartbeat, fmt.Errorf("%w: ping write: %w", ErrPongTimeout, err))
+				return
+			}
+		}
 	}
 }
 
@@ -446,13 +812,46 @@ func (c *Connection) dispatchTo(stream string, data []byte) {
 	if handler == nil {
 		return
 	}
+	// The measurement wraps ONLY the registered data handler. Gorilla handles ping/pong frames
+	// inside ReadMessage, before this point, so control frames never enter the histogram.
+	start := time.Now()
 	defer func() {
+		c.handlerLatency.record(time.Since(start))
 		if recovered := recover(); recovered != nil {
 			c.report(fmt.Errorf("binancews: handler panic on %s: %v", stream, recovered))
 		}
 	}()
 	handler(data)
 }
+
+// handlePong turns the outstanding ping's arming instant into one round-trip sample and disarms
+// its deadline in the same critical section. A pong with no ping outstanding (a stray or
+// unsolicited control frame) is not an RTT measurement.
+func (c *Connection) handlePong() {
+	c.pongMu.Lock()
+	var rtt time.Duration
+	if c.awaitingPong.Load() && !c.pingSentAt.IsZero() {
+		rtt = time.Since(c.pingSentAt)
+	}
+	if c.pongTimer != nil {
+		c.pongTimer.Stop()
+		c.pongTimer = nil
+	}
+	c.awaitingPong.Store(false)
+	c.pingSentAt = time.Time{}
+	c.pongMu.Unlock()
+	if rtt > 0 {
+		c.pongRTT.record(rtt)
+	}
+}
+
+// HandlerP99BucketMs reports the upper bound (ms) of the p99 data-handler duration bucket; zero
+// before the first frame is handled.
+func (c *Connection) HandlerP99BucketMs() int64 { return c.handlerLatency.p99BucketMs() }
+
+// PongRTTP99Ms reports the p99 pong round trip (ms) over the bounded ring; zero before the first
+// answered ping.
+func (c *Connection) PongRTTP99Ms() int64 { return c.pongRTT.p99Ms() }
 
 func (c *Connection) renewalLoop(interval time.Duration) {
 	defer c.wg.Done()
@@ -523,20 +922,42 @@ func closeCodeOf(err error) (int, string) {
 // the code the venue already sent.
 func (c *Connection) stopWith(initiator string, err error) {
 	c.closeOnce.Do(func() {
+		// The pong deadline must not fire after the close: it would count a pong error the
+		// evidence already snapshotted.
+		c.stopPongTimer()
 		code, reason := closeCodeOf(err)
 		dialAge := time.Duration(0)
 		if dialedAt := c.dialedAtMs.Load(); dialedAt > 0 {
 			dialAge = time.Since(time.UnixMilli(dialedAt))
 		}
+		lastFrameAge := time.Duration(0)
+		if last := c.lastMessageAt.Load(); last > 0 {
+			lastFrameAge = time.Since(time.UnixMilli(last))
+		}
+		remoteAddr, _ := c.remoteAddr.Load().(string)
 		c.evidenceMu.Lock()
 		c.evidence = CloseEvidence{
-			Code:      code,
-			Reason:    reason,
-			Initiator: initiator,
-			DialAge:   dialAge,
-			Streams:   int(c.streams.Load()),
+			Code:         code,
+			Reason:       reason,
+			Initiator:    initiator,
+			DialAge:      dialAge,
+			Streams:      int(c.streams.Load()),
+			Component:    c.component,
+			RemoteAddr:   remoteAddr,
+			LastFrameAge: lastFrameAge,
+			Pings:        c.pings.Load(),
+			PongErrors:   c.pongErrors.Load(),
 		}
 		c.evidenceMu.Unlock()
+		// Short-lived peer closes and unanswered pongs are evidence about the EDGE. A local
+		// shutdown/renewal is our own decision and must never feed the breaker.
+		if c.edgeBreaker != nil && (initiator == InitiatorRemote || initiator == InitiatorLocalHeartbeat) {
+			if host, _, splitErr := net.SplitHostPort(remoteAddr); splitErr == nil {
+				if c.edgeBreaker.recordShortClose(host, dialAge, time.Now()) && c.onEdgeBan != nil {
+					c.onEdgeBan()
+				}
+			}
+		}
 		c.connected.Store(false)
 		c.closed.Store(true)
 		c.cancel()

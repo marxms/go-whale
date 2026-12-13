@@ -50,8 +50,10 @@ func TestTargetedSettleDelay_OutlastsTheKlineSettleGrace(t *testing.T) {
 func TestEnqueueTargetedBucket_UsesTheSettleDelay(t *testing.T) {
 	t.Parallel()
 
+	// A bucket that JUST closed: this is the case the settle exists for.
+	justClosed := candle.BucketTimestamp(time.Now().Add(-5*time.Minute).UnixMilli(), "5m")
 	m := &Manager{queue: NewCoalescingQueue(16, 16)}
-	m.EnqueueTargetedBucket("binance", "future", "SKHYNIX/USDT", "5m", 1_785_909_600_000)
+	m.EnqueueTargetedBucket("binance", "future", "SKHYNIX/USDT", "5m", justClosed)
 
 	var job RecoveryJob
 	select {
@@ -65,9 +67,22 @@ func TestEnqueueTargetedBucket_UsesTheSettleDelay(t *testing.T) {
 			"enqueue does not use it, so the repair still fetches inside the settle window",
 			job.Delay, TargetedSettleDelay)
 	}
-	if job.TargetedBucket != 1_785_909_600_000 || job.TargetedTimeframe != "5m" {
-		t.Errorf("job targets bucket=%d tf=%q, want 1785909600000/5m — a settle that re-derives "+
+	if job.TargetedBucket != justClosed || job.TargetedTimeframe != "5m" {
+		t.Errorf("job targets bucket=%d tf=%q, want %d/5m — a settle that re-derives "+
 			"its window from the ring head can never reach a bucket that has already closed",
-			job.TargetedBucket, job.TargetedTimeframe)
+			job.TargetedBucket, job.TargetedTimeframe, justClosed)
+	}
+
+	// A bucket that closed long ago is already settled. Sleeping the grace for every
+	// historical bucket turned a ~1300-bucket repair into 30+ minutes of worker sleep.
+	old := candle.BucketTimestamp(time.Now().Add(-48*time.Hour).UnixMilli(), "5m")
+	m.EnqueueTargetedBucket("binance", "future", "BTC/USDT", "5m", old)
+	select {
+	case oldJob := <-m.queue.ReadPriority():
+		if oldJob.Delay != 0 {
+			t.Errorf("historical bucket delay = %v, want 0: it closed two days ago", oldJob.Delay)
+		}
+	default:
+		t.Fatal("no job for the historical bucket")
 	}
 }

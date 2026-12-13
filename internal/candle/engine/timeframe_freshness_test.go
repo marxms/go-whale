@@ -70,7 +70,7 @@ func TestTimeframeFreshnessSeesAFoldedParentAdvance(t *testing.T) {
 	for i := int64(0); i < 3; i++ {
 		ce.UpdateCandle("binance", "future", "BTC/USDT", "5m", candle.Candle{
 			Timestamp: bucket + i*5*60_000, Open: 100, High: 101, Low: 99, Close: 100.5,
-			Volume: 1, TakerBuyVolume: 0.5, Source: "ws_kline",
+			Volume: 1, TakerBuyVolume: 0.5, Source: "ws_kline", Final: true,
 		})
 	}
 	ce.FoldUp("binance", "future", "BTC/USDT", "5m", bucket+2*5*60_000)

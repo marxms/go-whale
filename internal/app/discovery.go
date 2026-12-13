@@ -363,6 +363,17 @@ func (a *App) runPeriodicGapReconciliation(interval time.Duration) {
 		return
 	}
 
+	// First pass shortly after startup: a restart can inherit a persisted gap deeper
+	// than one tick, and waiting a full interval before healing it is a choice nobody
+	// made. The delay lets the boot seed and the subscriptions settle first.
+	select {
+	case <-a.streamCtx.Done():
+		return
+	case <-time.After(recovery.BackstopFirstPassDelay):
+	}
+	a.logger().Info("periodic gap reconciliation: first pass")
+	a.reconcileGapsOnce(a.streamCtx, a.gapRecovery, a.consumerLatestTimestamp(), a.manager.ListSubscriptions(), time.Now(), interval)
+
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 

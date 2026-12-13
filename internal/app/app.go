@@ -14,6 +14,7 @@ import (
 	binancesdk "github.com/marxms/go-whale/internal/adapters/outbound/binance"
 	"github.com/marxms/go-whale/internal/adapters/outbound/binancerest"
 	"github.com/marxms/go-whale/internal/adapters/outbound/binancews"
+	"github.com/marxms/go-whale/internal/adapters/outbound/bingx"
 	"github.com/marxms/go-whale/internal/adapters/outbound/exchange"
 	"github.com/marxms/go-whale/internal/adapters/outbound/questdb"
 	redisstore "github.com/marxms/go-whale/internal/adapters/outbound/redis"
@@ -62,21 +63,18 @@ type App struct {
 	klineSymbols []string
 	// klineGapHeads keeps the earliest head across partial failed replacement attempts.
 	klineGapHeads klineGapHeads
-	// klineBackoff spaces watchdog redials after repeated failures. The failure
-	// count resets only after the feed has stayed healthy for StableAfter.
-	klineBackoff      binancews.Backoff
-	klineFailures     int
-	klineHealthySince time.Time
-	klineNextAttempt  time.Time
-	// klineReconnectExhausted is terminal: the bounded attempts are spent and the watchdog stopped
-	// redialing. The health probe publishes it so a silent scope is not mistaken for a quiet one.
-	klineReconnectExhausted bool
+	// klineBackoff spaces ONE partition's redials after repeated failures. Each partition owns its
+	// episode; there is no process-wide counter or terminal latch.
+	klineBackoff binancews.Backoff
+	// klinePartitionEpisodes is the per-partition redial cadence, keyed by the partition identity
+	// RestartPartition preserves across a redial. Only that partition's entry is cleared when it
+	// delivers a frame again.
+	klinePartitionEpisodes map[int]*klinePartitionEpisode
 	// Health probes must NEVER block on klineMu: the watchdog holds it across Stop/Start, whose
 	// dials are bounded at 40 s, while the compose healthcheck times out at 3 s. These atomics
 	// publish the last coherent state; a probe TRYs the lock and falls back to them.
-	klineFeedSnap      atomic.Value // klineFeedHolder
-	klineScopeSnap     atomic.Value // string
-	klineExhaustedSnap atomic.Bool
+	klineFeedSnap  atomic.Value // klineFeedHolder
+	klineScopeSnap atomic.Value // string
 	// klinePendingAttach holds symbols a previous attach failed on: already subscribed and
 	// seeded, so no later discovery cycle classifies them as new.
 	klinePendingAttach []string
@@ -126,6 +124,7 @@ type App struct {
 	metrics            AppMetrics
 	streamMetrics      streaming.Metrics
 	binanceMetrics     binancesdk.Metrics
+	bingxMetrics       bingx.Metrics
 	ingestionMetrics   ingestion.Metrics
 	engineMetrics      engine.Metrics
 	collectorMetrics   collector.Metrics
@@ -305,6 +304,23 @@ func (a *App) wireCandleSinks() {
 	a.candleEngine.OnSeedGap(func(key engine.CompositeKey, timestamp int64) {
 		if a.gapRecovery != nil {
 			a.gapRecovery.EnqueueTargetedBucket(key.Exchange, key.MarketType, key.Symbol, key.Timeframe, timestamp)
+		}
+	})
+	// A first repair that leaves a bucket marked requests the SECOND independent settled read.
+	// The manager owns the bound (one per bucket per episode), the settle delay, the REST budget
+	// and the retry policy; the engine only reports the state it can see.
+	a.candleEngine.OnRepairConfirmationNeeded(func(key engine.CompositeKey, timestamp int64) {
+		if a.gapRecovery != nil {
+			a.gapRecovery.EnqueueConfirmation(key.Exchange, key.MarketType, key.Symbol, key.Timeframe, timestamp)
+		}
+	})
+	// A bucket that closes carrying a mark gets its first authoritative read now; until the close
+	// it could only receive a non-authoritative open-bucket snapshot, which asks for no
+	// confirmation. The phase-specific dedupe key keeps the earlier open-bucket request from
+	// suppressing this one.
+	a.candleEngine.OnClosedBucketMarked(func(key engine.CompositeKey, timestamp int64) {
+		if a.gapRecovery != nil {
+			a.gapRecovery.EnqueueClosedBucketRepair(key.Exchange, key.MarketType, key.Symbol, key.Timeframe, timestamp)
 		}
 	})
 }

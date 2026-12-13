@@ -5,8 +5,12 @@ type Metrics struct {
 	DerivativesColdDegraded func(outcome string, n float64)
 	ColdPipelineBlocked     func(v float64)
 	ColdPipelinePendingRows func(v float64)
-	ColdSeedNoopRows        func(n float64)
-	ColdPipelineDropped     func(exchange, marketType string)
+	// Quarantine is the permanent part of an unconfirmed DAY: a lost outcome leaves the retry
+	// path forever, so cold_pipeline_blocked returning to 0 cannot be the last signal.
+	ColdPipelineQuarantinedDays func(v float64)
+	ColdPipelineQuarantinedRows func(v float64)
+	ColdSeedNoopRows            func(n float64)
+	ColdPipelineDropped         func(exchange, marketType string)
 }
 
 func (m Metrics) incColdPipelineDropped(exchange, marketType string) {
@@ -30,6 +34,15 @@ func (m Metrics) setColdPipelineBlocked(v float64) {
 func (m Metrics) setColdPipelinePendingRows(v float64) {
 	if m.ColdPipelinePendingRows != nil {
 		m.ColdPipelinePendingRows(v)
+	}
+}
+
+func (m Metrics) setColdPipelineQuarantined(days, rows float64) {
+	if m.ColdPipelineQuarantinedDays != nil {
+		m.ColdPipelineQuarantinedDays(days)
+	}
+	if m.ColdPipelineQuarantinedRows != nil {
+		m.ColdPipelineQuarantinedRows(rows)
 	}
 }
 

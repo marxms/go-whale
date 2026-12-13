@@ -38,19 +38,18 @@ type klineFeedHolder struct{ feed klineFeed }
 func (a *App) publishKlineSnapshotLocked() {
 	a.klineFeedSnap.Store(klineFeedHolder{feed: a.klineFeed})
 	a.klineScopeSnap.Store(a.klineScope)
-	a.klineExhaustedSnap.Store(a.klineReconnectExhausted)
 }
 
-// klineHealthState returns the feed, scope and terminal flag WITHOUT ever blocking on klineMu.
-// If the lock is momentarily held (the normal case), the last published snapshot is used.
-func (a *App) klineHealthState() (feed klineFeed, scope string, exhausted bool) {
+// klineHealthState returns the feed and scope WITHOUT ever blocking on klineMu. If the lock is
+// momentarily held (the normal case), the last published snapshot is used.
+func (a *App) klineHealthState() (feed klineFeed, scope string) {
 	if a.klineMu.TryLock() {
 		defer a.klineMu.Unlock()
-		return a.klineFeed, a.klineScope, a.klineReconnectExhausted
+		return a.klineFeed, a.klineScope
 	}
 	holder, _ := a.klineFeedSnap.Load().(klineFeedHolder)
 	scope, _ = a.klineScopeSnap.Load().(string)
-	return holder.feed, scope, a.klineExhaustedSnap.Load()
+	return holder.feed, scope
 }
 
 type klineGapHeads map[engine.CompositeKey]int64
@@ -163,6 +162,7 @@ func (a *App) startKlineFeed(ctx context.Context, exchangeID, marketType string,
 	a.klineFeed = feed
 	a.klineScope = exchangeID + ":" + marketType
 	a.klineSymbols = appendMissing(nil, symbols)
+	a.klinePartitionEpisodes = nil
 	a.publishKlineSnapshotLocked()
 	a.candleEngine.RegisterDerivedScope(exchangeID, marketType, binancesdk.KlineFeedInterval)
 	a.klineMu.Unlock()
@@ -181,36 +181,30 @@ func (a *App) startKlineFeed(ctx context.Context, exchangeID, marketType string,
 //
 // The aggTrade path carries exactly this, and for exactly this reason: the SDK's own reconnect is
 // insufficient.
-// declareVenueOwnership hands every timeframe of the scope to the venue's kline
-// feed and retires the tape's admitted/applied pair. Every derived timeframe is
-// included: the fold produces 15m through 1w from the 5m feed, so leaving any of
-// them to the tape would restore the two-writer topology this design removed.
-// noteKlineHealthy starts, or advances, the stability window that clears the
-// reconnect failure count. A feed that delivered one frame and died must not
-// reset the count on the same tick it failed.
-func (a *App) noteKlineHealthy() {
-	now := time.Now()
-	if a.klineHealthySince.IsZero() {
-		a.klineHealthySince = now
-		return
-	}
-	if a.klineBackoffPolicy().Stable(now.Sub(a.klineHealthySince)) {
-		a.klineFailures = 0
-		a.klineReconnectExhausted = false
-		a.publishKlineSnapshotLocked()
-	}
+// klinePartitionEpisode is one partition's redial cadence. The key is the partition identity that
+// RestartPartition preserves across a redial, so a failed attempt continues the SAME episode
+// instead of looking like a fresh one. There is deliberately no process-wide counter or latch:
+// one partition's failures must never consume another's budget or stop the watchdog.
+type klinePartitionEpisode struct {
+	attempts    int
+	nextAttempt time.Time
+	// framesAt is the partition's delivered-frame count at the episode's baseline: when the
+	// episode started, or when the first frame after a redial arrived. Growth beyond it starts
+	// (and then confirms) the sustained-delivery proof window.
+	framesAt int64
+	// provenAt is when the first frame after a redial arrived. The episode survives until the
+	// partition has ALSO stayed delivering for the policy's stable window, so a connection that
+	// delivers one frame and dies does not restart the backoff at its base delay.
+	provenAt time.Time
 }
 
-// Bounded redial for the kline feed. The 30s watchdog tick is the OBSERVATION cadence; the redial
-// itself backs off from 1s to 30s with full jitter and stops after a declared number of attempts,
-// so a persistent dial failure becomes a named terminal state instead of an endless loop.
+// Bounded redial for ONE kline partition. The 30s watchdog tick is the OBSERVATION cadence; the
+// redial itself backs off from 1s to 30s with full jitter. There is no attempt ceiling: a
+// partition that keeps failing keeps being retried for the life of the process, because a dead
+// partition's symbols have no other producer.
 const (
 	klineReconnectBase = time.Second
 	klineReconnectCap  = 30 * time.Second
-	// Six attempts reach the cap (1+2+4+8+16+30 ≈ 61s of waiting). Past it the feed is terminal
-	// and an operator/supervisor decides; retrying forever at a fixed cadence is exactly the loop
-	// this bound removes.
-	klineMaxReconnectAttempts = 6
 )
 
 func (a *App) klineBackoffPolicy() binancews.Backoff {
@@ -224,6 +218,53 @@ func (a *App) klineBackoffPolicy() binancews.Backoff {
 	return a.klineBackoff
 }
 
+// partitionStatsKlineFeed is the optional evidence a feed may offer. A test fake need not.
+type partitionStatsKlineFeed interface {
+	PartitionStats() []binancesdk.PartitionStat
+}
+
+// settleKlinePartitionEpisodes ends an episode only after its partition has BOTH delivered a
+// frame after the redial and stayed delivering for the policy's stable window. A single frame
+// followed by silence keeps the episode (and its grown attempt count): clearing on one frame let
+// a flapping partition redial at the base delay forever. Only the proven partition's entry is
+// cleared; a sister's backoff is untouched.
+func (a *App) settleKlinePartitionEpisodes(feed klineFeed) {
+	if len(a.klinePartitionEpisodes) == 0 {
+		return
+	}
+	stats, ok := feed.(partitionStatsKlineFeed)
+	if !ok {
+		return
+	}
+	now := time.Now()
+	policy := a.klineBackoffPolicy()
+	for _, stat := range stats.PartitionStats() {
+		episode, tracked := a.klinePartitionEpisodes[stat.ID]
+		if !tracked {
+			continue
+		}
+		if episode.provenAt.IsZero() {
+			// The first frame since the redial starts the proof window.
+			if stat.Frames > episode.framesAt {
+				episode.provenAt = now
+				episode.framesAt = stat.Frames
+				if policy.Stable(0) {
+					delete(a.klinePartitionEpisodes, stat.ID)
+				}
+			}
+			continue
+		}
+		// The window elapsed AND another frame arrived inside it: the connection stayed delivering.
+		if stat.Frames > episode.framesAt && policy.Stable(now.Sub(episode.provenAt)) {
+			delete(a.klinePartitionEpisodes, stat.ID)
+		}
+	}
+}
+
+// declareVenueOwnership hands every timeframe of the scope to the venue's kline
+// feed and retires the tape's admitted/applied pair. Every derived timeframe is
+// included: the fold produces 15m through 1w from the 5m feed, so leaving any of
+// them to the tape would restore the two-writer topology this design removed.
 func (a *App) declareVenueOwnership(exchangeID, marketType string) {
 	if a.handler == nil || a.candleEngine == nil || a.tfReg == nil {
 		return
@@ -283,44 +324,38 @@ func (a *App) restartKlineFeedIfSilent(ctx context.Context, exchangeID, marketTy
 		// redialing the same route repeats the outage. The feed logged it once.
 		return false
 	}
+	// A partition that delivered its first frame since its redial is no longer in an episode.
+	// This runs BEFORE the healthy early-return, which is the normal path after recovery.
+	a.settleKlinePartitionEpisodes(feed)
 	silent, havePartitions := feed.SecondsSinceLastFrame()
 	restartNeeded := feed.NeedsRestart()
+	// A terminal transport fault names its partition immediately. Reading it before the healthy
+	// early-return is what lets the re-dial happen on the next 30s tick instead of waiting out
+	// the 60s silence limit, without touching a delivering sister.
+	var faultStat binancesdk.PartitionStat
+	var faultMembers []string
+	faulted := false
+	if faultedFeed, ok := feed.(faultedKlineFeed); ok && len(a.klinePendingAttach) == 0 {
+		faultStat, faultMembers, faulted = faultedFeed.FaultedPartition(binancesdk.KlineFaultRedialWindow)
+	}
 	if len(a.klineSymbols) == 0 && len(a.klinePendingAttach) == 0 && !restartNeeded {
 		return false
 	}
-	if havePartitions && silent < binancesdk.KlineSilenceLimitSeconds && !restartNeeded && len(a.klinePendingAttach) == 0 {
-		a.noteKlineHealthy()
+	if havePartitions && silent < binancesdk.KlineSilenceLimitSeconds && !restartNeeded && !faulted && len(a.klinePendingAttach) == 0 {
 		return false
 	}
-	now := time.Now()
-	if a.klineReconnectExhausted {
-		return true
-	}
-	if now.Before(a.klineNextAttempt) {
-		return false
-	}
-	if a.klineFailures >= klineMaxReconnectAttempts {
-		a.klineReconnectExhausted = true
-		a.publishKlineSnapshotLocked()
-		a.logger().Error("kline feed: reconnect exhausted; automatic redial stopped",
-			"attempts", a.klineFailures,
-			"exchange", exchangeID,
-			"market_type", marketType,
-			"symbols", len(a.klineSymbols)+len(a.klinePendingAttach))
-		return true
-	}
-	a.klineHealthySince = time.Time{}
-	//nolint:gosec // G404: reconnect jitter, not a cryptographic use.
-	delay := a.klineBackoffPolicy().Delay(a.klineFailures, rand.Float64())
-	a.klineFailures++
-	a.klineNextAttempt = now.Add(delay)
 
 	// Partition-scoped recovery first: when one partition is silent and a sister is delivering, the
 	// fault is the partition's, and restarting the fleet would close the healthy sister and mark
-	// symbols that never lost their producer.
+	// symbols that never lost their producer. The per-partition episode gates the redial; there is
+	// no process-wide budget and no terminal state, so this keeps retrying for the life of the
+	// process.
 	if scoped, ok := feed.(partitionScopedKlineFeed); ok && !restartNeeded && len(a.klinePendingAttach) == 0 {
+		if faulted {
+			return a.restartKlinePartition(ctx, exchangeID, marketType, scoped, faultStat, faultMembers, "transport fault")
+		}
 		if stat, members, found := scoped.SilentPartition(binancesdk.KlineSilenceLimitSeconds); found {
-			return a.restartKlinePartition(ctx, exchangeID, marketType, scoped, stat, members)
+			return a.restartKlinePartition(ctx, exchangeID, marketType, scoped, stat, members, "silence")
 		}
 	}
 	switch {
@@ -372,6 +407,8 @@ func (a *App) restartKlineFeedIfSilent(ctx context.Context, exchangeID, marketTy
 	a.klineFeed = fresh
 	a.klineSymbols = fleet
 	a.klinePendingAttach = nil
+	// A fresh feed numbers its partitions from scratch, so the old episodes cannot be matched to it.
+	a.klinePartitionEpisodes = nil
 	a.publishKlineSnapshotLocked()
 
 	// THE HOLE THE RESTART JUST LEFT, HEALED THE WAY THE PROCESS RESTART ALREADY HEALS ITS OWN.
@@ -404,19 +441,49 @@ type partitionScopedKlineFeed interface {
 	RestartPartition(int) error
 }
 
+// faultedKlineFeed is the optional capability for reacting to a terminal transport error. It is
+// separate so an older fake remains a valid partition-scoped feed.
+type faultedKlineFeed interface {
+	FaultedPartition(float64) (binancesdk.PartitionStat, []string, bool)
+}
+
 // restartKlinePartition heals one silent partition without touching the fleet. The mark is scoped
 // to that partition's members: they are the only symbols whose producer disappeared.
+//
+// The redial is spaced by this partition's own episode. A failed attempt keeps the counter, so a
+// partition that keeps failing backs off instead of hammering; the episode ends only when the
+// partition delivers a frame, and by then only its own entry is cleared.
 func (a *App) restartKlinePartition(
 	ctx context.Context,
 	exchangeID, marketType string,
 	scoped partitionScopedKlineFeed,
 	stat binancesdk.PartitionStat,
 	members []string,
+	cause string,
 ) bool {
+	now := time.Now()
+	if a.klinePartitionEpisodes == nil {
+		a.klinePartitionEpisodes = make(map[int]*klinePartitionEpisode)
+	}
+	episode := a.klinePartitionEpisodes[stat.ID]
+	if episode == nil {
+		episode = &klinePartitionEpisode{framesAt: stat.Frames}
+		a.klinePartitionEpisodes[stat.ID] = episode
+	}
+	if now.Before(episode.nextAttempt) {
+		return false
+	}
+	//nolint:gosec // G404: reconnect jitter, not a cryptographic use.
+	delay := a.klineBackoffPolicy().Delay(episode.attempts, rand.Float64())
+	episode.attempts++
+	episode.nextAttempt = now.Add(delay)
+
 	a.logger().Error("kline feed: one partition is not delivering; restarting ONLY that partition",
 		"partition", stat.ID,
 		"symbols", len(members),
 		"silent_seconds", stat.LastFrameAge.Seconds(),
+		"cause", cause,
+		"attempt", episode.attempts,
 		"exchange", exchangeID,
 		"market_type", marketType)
 
@@ -435,10 +502,17 @@ func (a *App) restartKlinePartition(
 	a.reserveKlineGapHeads(ctx, exchangeID, marketType, a.klineSymbols)
 
 	if err := scoped.RestartPartition(stat.ID); err != nil {
+		// The episode keeps its attempt count and deadline: the owner retries THIS partition on a
+		// later tick. The healthy sister is not involved and the watchdog is not disarmed.
 		a.logger().Error("kline feed: partition restart failed; the scope keeps its other partitions",
-			"partition", stat.ID, "error", err)
+			"partition", stat.ID, "attempt", episode.attempts, "error", err)
 		return a.streamCtx != nil && a.streamCtx.Err() != nil
 	}
+	// RestartPartition preserves the victim's id on the fresh connection, whose frame counter now
+	// starts at zero. The episode survives until that connection proves itself: a dial, or one
+	// frame followed by silence, is not recovery, and the grown attempt count must carry over.
+	episode.framesAt = 0
+	episode.provenAt = time.Time{}
 	if a.gapRecovery != nil {
 		recovery.EnqueueBootGap(ctx, a.gapRecovery, a.klineGapHeads, exchangeID, marketType, members, time.Now())
 	}

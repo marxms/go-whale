@@ -27,7 +27,7 @@ func TestFoldMarksProvisionalWhenTheResultCannotBeTrue(t *testing.T) {
 		ce.UpdateCandle(ex, mt, sym, "5m", candle.Candle{
 			Timestamp: base + i*childMs, Open: 95, High: 90, Low: 95, Close: 95,
 			Volume: 10, TakerBuyVolume: 6, TakerSellVolume: 4,
-			Source: string(redisstore.CandleMergeSourceWSKline),
+			Source: string(redisstore.CandleMergeSourceWSKline), Final: true,
 		})
 		ce.FoldUp(ex, mt, sym, "5m", base+i*childMs)
 	}

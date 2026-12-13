@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -65,7 +66,7 @@ func (c *scoreRangeColdStore) Stats() candle.ColdStoreStats { return candle.Cold
 type scoreRangeRig struct {
 	tiered *TieredStore
 	redis  *redisstore.RedisStore
-	cold   *scoreRangeColdStore
+	cold   candle.ColdStore
 }
 
 func newScoreRangeRig(ctx context.Context, t *testing.T, hotCap int) *scoreRangeRig {
@@ -208,5 +209,117 @@ func TestTieredStore_GetCandlesByScoreRange_NoColdTier(t *testing.T) {
 	}
 	if len(got) != 50 || got[0].Timestamp != hot[0].Timestamp {
 		t.Fatalf("hot-only read must return the 50 seeded buckets ascending, got %d members (first=%d)", len(got), got[0].Timestamp)
+	}
+}
+
+// pendingColdStore holds a complete series that the writer admitted but has not applied yet:
+// the rows exist, but a read that does not wait for the apply barrier sees an empty tier. That
+// is the exact window in which the repair was validated as still missing.
+type pendingColdStore struct {
+	rows    []candle.Candle
+	applied atomic.Bool
+}
+
+func (c *pendingColdStore) WriteBatches(context.Context, map[candle.SeriesKey][]candle.Candle) error {
+	return nil
+}
+
+func (c *pendingColdStore) QueryRange(_ context.Context, _, _, _, _ string, from, to time.Time, limit int) ([]candle.Candle, error) {
+	if !c.applied.Load() {
+		return nil, nil
+	}
+	return (&scoreRangeColdStore{rows: c.rows}).QueryRange(context.Background(), "", "", "", "", from, to, limit)
+}
+
+func (c *pendingColdStore) GetOldestTimestamp(context.Context, string, string, string, string) (time.Time, error) {
+	return time.Time{}, nil
+}
+func (c *pendingColdStore) Close() error                 { return nil }
+func (c *pendingColdStore) Stats() candle.ColdStoreStats { return candle.ColdStoreStats{} }
+
+// applyingColdStore adds the apply barrier over the pending rows: WaitApplied models the WAL
+// reaching the captured target, which is what makes the admitted rows readable.
+type applyingColdStore struct{ *pendingColdStore }
+
+func (c *applyingColdStore) CaptureApplyTarget(context.Context) (int64, error) { return 1, nil }
+
+func (c *applyingColdStore) WaitApplied(context.Context, int64) error {
+	c.applied.Store(true)
+	return nil
+}
+
+// blockingColdStore implements the barrier but its writer never catches up, so any wait must
+// end on the read's deadline instead of the writer applying.
+type blockingColdStore struct{ pendingColdStore }
+
+func (c *blockingColdStore) CaptureApplyTarget(context.Context) (int64, error) { return 1, nil }
+
+func (c *blockingColdStore) WaitApplied(ctx context.Context, _ int64) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestTieredStore_GetCandlesByScoreRange_WaitsForApplyBeforeValidation is the regression for
+// `missing=1` on a correct repair: the validator ran between admission and WAL application, so
+// the cold tier answered without the repaired bucket and the manager resent the repair.
+func TestTieredStore_GetCandlesByScoreRange_WaitsForApplyBeforeValidation(t *testing.T) {
+	ctx := context.Background()
+	tfMs, _ := candle.ParseTimeframeMs(srTimeframe)
+	newest := candle.BucketTimestamp(time.Now().UnixMilli(), srTimeframe) - tfMs
+	cold := srSeries(newest, 1000, tfMs)
+	hot := cold[len(cold)-521:] // deeper than the hot cap only at the head
+	gapStart := newest - 900*tfMs
+
+	rig := newScoreRangeRig(t.Context(), t, 521)
+	pending := &pendingColdStore{rows: cold}
+	rig.tiered.SetColdStore(pending) // a ColdStore without the barrier
+	if err := rig.redis.SeedCandlesBatch(ctx, srExchange, srMarketType, srSymbol, srTimeframe, hot); err != nil {
+		t.Fatalf("seeding the hot tier: %v", err)
+	}
+	validator := recovery.NewRedisValidator(recovery.DefaultStorageWriter{Store: rig.tiered})
+
+	// Control: reading before the apply sees the hot head, so a correct repair reports missing.
+	if valid, missing := validator.Validate(ctx, srExchange, srMarketType, srSymbol, srTimeframe, gapStart, newest+tfMs); valid || missing == 0 {
+		t.Fatalf("pre-apply read must fail: got valid=%v missing=%d (want false/>0)", valid, missing)
+	}
+
+	// With the barrier wired, the same call admits the pending apply and the repair passes.
+	rig.tiered.SetColdStore(&applyingColdStore{pending})
+	valid, missing := validator.Validate(ctx, srExchange, srMarketType, srSymbol, srTimeframe, gapStart, newest+tfMs)
+	if !valid || missing != 0 {
+		t.Fatalf("read after the apply barrier must validate the gap: got valid=%v missing=%d (want true/0)", valid, missing)
+	}
+}
+
+// TestTieredStore_GetCandlesByScoreRange_BarrierTimeoutReturnsHotOnly keeps a stalled writer
+// from failing the caller: the read degrades to the hot answer, with the existing cold-degraded
+// counter incremented, instead of returning an error.
+func TestTieredStore_GetCandlesByScoreRange_BarrierTimeoutReturnsHotOnly(t *testing.T) {
+	ctx := context.Background()
+	tfMs, _ := candle.ParseTimeframeMs(srTimeframe)
+	newest := candle.BucketTimestamp(time.Now().UnixMilli(), srTimeframe) - tfMs
+	cold := srSeries(newest, 100, tfMs)
+	hot := cold[len(cold)-50:]
+
+	rig := newScoreRangeRig(t.Context(), t, 521)
+	rig.tiered.SetColdStore(&blockingColdStore{pendingColdStore{rows: cold}})
+	var degraded atomic.Int32
+	rig.tiered.SetMetrics(Metrics{ColdDurableFalse: func(_, _ string) { degraded.Add(1) }})
+	if err := rig.redis.SeedCandlesBatch(ctx, srExchange, srMarketType, srSymbol, srTimeframe, hot); err != nil {
+		t.Fatalf("seeding the hot tier: %v", err)
+	}
+
+	// The caller's own deadline is shorter than the barrier's named cap; the wait honors it.
+	bounded, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	got, err := rig.tiered.GetCandlesByScoreRange(bounded, srExchange, srMarketType, srSymbol, srTimeframe, hot[0].Timestamp-tfMs, newest)
+	if err != nil {
+		t.Fatalf("a barrier timeout must degrade to hot-only, not error: %v", err)
+	}
+	if len(got) != len(hot) || got[0].Timestamp != hot[0].Timestamp {
+		t.Fatalf("barrier timeout must return exactly the hot rows, got %d members (first=%d)", len(got), got[0].Timestamp)
+	}
+	if degraded.Load() == 0 {
+		t.Fatal("a failed apply barrier must increment the existing cold-degraded counter")
 	}
 }

@@ -25,6 +25,44 @@ const derivativesOldestBySymbolQuery = "SELECT symbol, min(timestamp) FROM " + d
 	" WHERE source = $1 AND exchange = $2 AND market_type = $3 AND timeframe = $4" +
 	" GROUP BY symbol"
 
+// derivativesLatestBySymbolQuery is the freshness half of the seeded proof. Depth alone let a
+// symbol whose series stopped fifteen days ago count as seeded: the ledger saw old history,
+// the 72h tail could not reach the hole, and nothing requested the deep pass again.
+const derivativesLatestBySymbolQuery = "SELECT symbol, max(timestamp) FROM " + derivativesTableName +
+	" WHERE source = $1 AND exchange = $2 AND market_type = $3 AND timeframe = $4" +
+	" GROUP BY symbol"
+
+// LatestDerivativesBySymbol returns, per symbol, the newest instant the durable table holds.
+func (q *Store) LatestDerivativesBySymbol(
+	ctx context.Context,
+	source, exchange, marketType, timeframe string,
+) (map[string]time.Time, error) {
+	rows, err := q.pgPool.Query(ctx, derivativesLatestBySymbolQuery, source, exchange, marketType, timeframe)
+	if err != nil {
+		q.errCount.Add(1)
+		return nil, fmt.Errorf("questdb durable latest of %q: %w", timeframe, err)
+	}
+	defer rows.Close()
+	out := make(map[string]time.Time)
+	for rows.Next() {
+		var symbol string
+		var latest *time.Time
+		if err := rows.Scan(&symbol, &latest); err != nil {
+			q.errCount.Add(1)
+			return nil, fmt.Errorf("questdb durable latest of %q: scan: %w", timeframe, err)
+		}
+		if latest == nil {
+			continue
+		}
+		out[symbol] = latest.UTC()
+	}
+	if err := rows.Err(); err != nil {
+		q.errCount.Add(1)
+		return nil, fmt.Errorf("questdb durable latest of %q: iteration: %w", timeframe, err)
+	}
+	return out, nil
+}
+
 // OldestDerivativesBySymbol returns, per symbol, the oldest instant the durable table holds
 // for that scope.
 //

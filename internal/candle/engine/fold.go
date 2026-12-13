@@ -45,18 +45,32 @@ func (ce *CandleEngine) RepairAncestors(exchange, marketType, childTF string, ma
 	}
 }
 
-// markAncestorsIncomplete marks every EXISTING ancestor that contains the given marked bucket as
-// provisional, without rebuilding its values. Rebuilding from a provisional child is forbidden;
-// leaving the ancestor unmarked is what made a coarser timeframe fold it as clean.
+// markAncestorsIncomplete marks every EXISTING ancestor that contains the given marked bucket,
+// without rebuilding its values. Rebuilding from a provisional child is forbidden; leaving the
+// ancestor unmarked is what made a coarser timeframe fold it as clean.
+//
+// THE CAUSE TRAVELS WITH THE MARK. A bucket marked while still OPEN lost only the volume
+// accumulated during the hole — its prices are exact — so an ancestor that is also open stays
+// volume-incomplete instead of being escalated to provisional. Escalating every level kept large
+// bars unproven for hours after a restart (4h until the next boundary, 1d until midnight, 1w
+// until Monday), because only a venue final frame clears a provisional mark. A CLOSED ancestor is
+// a different claim: it can no longer be completed by the edge of the hole, so it is provisional.
 func (ce *CandleEngine) markAncestorsIncomplete(exchange, marketType, symbol, childTF string, childTS int64) {
 	now := time.Now().UnixMilli()
+	kind := ce.gapKindAt(exchange, marketType, symbol, childTF, childTS)
 	for _, step := range candle.FoldChain() {
 		if step.Child != childTF {
 			continue
 		}
 		parentTS := candle.BucketTimestamp(childTS, step.TF)
+		parentMs, _ := candle.ParseTimeframeMs(step.TF)
+		markKind := kind
+		if parentMs > 0 && parentTS+parentMs <= now {
+			markKind = candle.GapProvisional
+		}
 		key := CompositeKey{exchange, marketType, symbol, step.TF}
 		var callback func()
+		found := false
 		ce.mu.Lock()
 		if buf, ok := ce.buffers[key]; ok {
 			for i := 0; i < buf.Len(); i++ {
@@ -64,12 +78,15 @@ func (ce *CandleEngine) markAncestorsIncomplete(exchange, marketType, symbol, ch
 				if old.Timestamp != parentTS {
 					continue
 				}
-				hasGap, gapKind := candle.MergeGapMark(old, candle.Candle{HasGap: true, GapKind: candle.GapProvisional})
+				found = true
+				hasGap, gapKind := candle.MergeGapMark(old, candle.Candle{HasGap: true, GapKind: markKind})
 				if hasGap == old.HasGap && gapKind == old.GapKind {
+					kind = old.GapKind
 					break
 				}
 				old.HasGap, old.GapKind = hasGap, gapKind
 				buf.SetAt(i, old)
+				kind = gapKind
 				callback = ce.notifyGapChange(key, old, step, parentTS, now, false)
 				break
 			}
@@ -78,8 +95,27 @@ func (ce *CandleEngine) markAncestorsIncomplete(exchange, marketType, symbol, ch
 		if callback != nil {
 			callback()
 		}
+		if !found {
+			// No stored ancestor to carry the cause: the coarser level must not launder a missing
+			// link into a volume-only promise.
+			kind = candle.GapProvisional
+		}
 		childTF, childTS = step.TF, parentTS
 	}
+}
+
+// gapKindAt returns a stored bucket's gap cause, or GapUnknown when the ring does not hold it.
+func (ce *CandleEngine) gapKindAt(exchange, marketType, symbol, tf string, ts int64) candle.GapKind {
+	ce.mu.RLock()
+	defer ce.mu.RUnlock()
+	buf, ok := ce.buffers[CompositeKey{exchange, marketType, symbol, tf}]
+	if !ok {
+		return candle.GapUnknown
+	}
+	if c := candle.FindByTimestamp(buf, ts); c != nil {
+		return c.GapKind
+	}
+	return candle.GapUnknown
 }
 
 // notifyGapChange arms the revision callback for a completeness change on a stored parent. A bucket
@@ -112,14 +148,20 @@ func (ce *CandleEngine) notifyGapChange(
 // rebuildFromChildren recomputes one parent bucket and reports whether it was written.
 func (ce *CandleEngine) rebuildFromChildren(exchange, marketType, symbol string, step candle.FoldStep, parentTS int64, existingOnly bool) bool {
 	ce.mu.Lock()
+	key := CompositeKey{exchange, marketType, symbol, step.TF}
 	var callback func()
+	// markedFn requests the post-close settled read for the parent this push CLOSES.
+	var markedFn func(CompositeKey, int64)
+	var markedTS int64
 	defer func() {
 		ce.mu.Unlock()
 		if callback != nil {
 			callback()
 		}
+		if markedFn != nil {
+			markedFn(key, markedTS)
+		}
 	}()
-	key := CompositeKey{exchange, marketType, symbol, step.TF}
 	if existingOnly && candle.FindByTimestamp(ce.buffers[key], parentTS) == nil {
 		return false
 	}
@@ -157,10 +199,18 @@ func (ce *CandleEngine) rebuildFromChildren(exchange, marketType, symbol string,
 			continue
 		}
 		if old.Origin == candle.OriginNative {
-			// A native parent keeps its VALUES, but completeness is not one of them: a child heard
-			// partially makes the parent's coverage unproven, so the mark travels even when the
-			// rebuild is skipped.
-			hasGap, gapKind := candle.MergeGapMark(old, parent)
+			// A native parent keeps its VALUES, but completeness is its CHILDREN's claim — only when
+			// the children's fold AGREES with what the venue stated. Complete children with the same
+			// values prove the bucket and the mark clears: OR-ing the old mark (MergeGapMark) kept a
+			// repaired parent marked forever — measured 2026-12-12, native 1h/2h/4h parents stayed
+			// provisional long after every child was complete, silencing ~79% of the fleet's decisions.
+			// A DIFFERING native value is the case the mark exists for: the venue's own record is
+			// short against the fold (or a settle lowered it), so it stays marked until a settled read
+			// heals it — complete children cannot vouch for a value they contradict.
+			hasGap, gapKind := parent.HasGap, parent.GapKind
+			if parent.HasGap || !candle.SameFoldValues(old, parent) {
+				hasGap, gapKind = candle.MergeGapMark(old, parent)
+			}
 			if hasGap == old.HasGap && gapKind == old.GapKind {
 				return true
 			}
@@ -194,9 +244,17 @@ func (ce *CandleEngine) rebuildFromChildren(exchange, marketType, symbol string,
 	if !hasLatest || parentTS > latest.Timestamp {
 		parent.CreatedAt, parent.LastUpdate = now, now
 		buf.Push(parent)
-		if hasLatest && ce.onClose != nil {
-			fn, closed := ce.onClose, latest
-			callback = func() { fn(key, closed) }
+		if hasLatest {
+			if ce.onClose != nil {
+				fn, closed := ce.onClose, latest
+				callback = func() { fn(key, closed) }
+			}
+			// This push closed the previous parent. A mark it carried can now be proven by a
+			// settled read, exactly as on the native close path.
+			if latest.HasGap {
+				markedFn = ce.onClosedBucketMarked
+				markedTS = latest.Timestamp
+			}
 		}
 		return true
 	}

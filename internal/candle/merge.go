@@ -176,7 +176,8 @@ func MergeLateIntoClosed(stored, late Candle, now int64) Candle {
 //
 // It reports false when the frame carries no newer reading and the caller must leave the bucket
 // alone. Local marks survive because they describe THIS PROCESS's treatment of the bucket, not
-// the market.
+// the market — except against the venue's FINAL frame, whose total covers the whole bucket and
+// therefore settles whatever a mark was waiting for.
 func MergeOpenVenueFrame(stored, incoming Candle, now int64) (Candle, bool) {
 	if incoming.KlineEventAt > 0 && incoming.KlineEventAt <= stored.KlineEventAt {
 		return stored, false
@@ -184,12 +185,23 @@ func MergeOpenVenueFrame(stored, incoming Candle, now int64) (Candle, bool) {
 	merged := incoming
 	merged.CreatedAt = FirstNonZeroInt(stored.CreatedAt, now)
 	merged.LastUpdate = now
+	// FINALITY KNOWLEDGE IS STICKY. A live frame teaches a restored bucket that finality is now
+	// observable; once observed, a later reading that does not carry the knowledge cannot make
+	// the bucket look restored again. See candle.Candle.FinalKnown.
+	merged.FinalKnown = incoming.FinalKnown || stored.FinalKnown
 	// OUR OWN MARKS SURVIVE. They describe this process's treatment of the bucket, not the
 	// market, so the venue has nothing to say about them and replacing them with its silence
 	// would erase the only evidence the repair path reads.
 	// The venue's frame says nothing about WHY we marked the bucket, so the stored cause survives;
 	// an incoming cause of its own is kept only when it promises less.
 	merged.HasGap, merged.GapKind = MergeGapMark(stored, incoming)
+	// THE FINAL FRAME IS THE EXCEPTION. Its total covers the WHOLE bucket, so a mark written
+	// before it arrived — the restart's provisional admission, for example — is settled by the
+	// venue's own complete statement. Only a same-bucket frame while the bucket is still open can
+	// reach here; a final frame for an already-closed bucket never does.
+	if incoming.Final {
+		merged.HasGap, merged.GapKind = false, GapUnknown
+	}
 	merged.SideUnknownCount = stored.SideUnknownCount
 	merged.LateTradeCount = stored.LateTradeCount
 	return merged, true

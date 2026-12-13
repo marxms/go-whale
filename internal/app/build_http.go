@@ -118,14 +118,44 @@ func (a *App) newHTTPRouter(
 	derivBaselines derivatives.BaselineReader,
 	derivPrices derivatives.PriceReader,
 ) http.Handler {
+	// The projection routes are mounted only when BOTH read sources exist. Assigning a nil
+	// concrete pointer to an interface would produce a non-nil interface and a panic on the
+	// first request, so the guards are here, not in the router.
+	var recoveryMarks httpapi.RecoveryMarkSource
+	if a.candleEngine != nil {
+		recoveryMarks = a.candleEngine
+	}
+	var pendingRepairs httpapi.PendingRepairSource
+	if a.gapRecovery != nil {
+		pendingRepairs = a.gapRecovery
+	}
+	// Operator re-proof needs BOTH the engine (to refuse a bucket it does not retain) and the
+	// manager (to enqueue the targeted repair). Assign each only when the concrete pointer exists:
+	// a nil pointer in an interface would answer the 503 guard and then panic.
+	var reproofEngine httpapi.ReproofEngine
+	if a.candleEngine != nil {
+		reproofEngine = a.candleEngine
+	}
+	var reproofEnqueuer httpapi.ReproofEnqueuer
+	var reproofInline httpapi.ReproofInlineRunner
+	if a.gapRecovery != nil {
+		reproofEnqueuer = a.gapRecovery
+		reproofInline = a.gapRecovery
+	}
+
 	return httpapi.NewRouterWithMetricsAndLogger(
 		httpapi.ReadPorts{
-			Candles:      a.store,
-			BatchCandles: a.store,
-			Symbols:      a.store,
-			AllSymbols:   a.store,
-			LastTrades:   a.store,
-			Metrics:      a.metricsHandler,
+			Candles:         a.store,
+			BatchCandles:    a.store,
+			Symbols:         a.store,
+			AllSymbols:      a.store,
+			LastTrades:      a.store,
+			Metrics:         a.metricsHandler,
+			RecoveryMarks:   recoveryMarks,
+			PendingRepairs:  pendingRepairs,
+			ReproofEngine:   reproofEngine,
+			ReproofEnqueuer: reproofEnqueuer,
+			ReproofInline:   reproofInline,
 		},
 		a.defaultExchange, a.defaultMarketType, a.metricsCollector,
 		derivReader, derivBaselines, derivPrices,

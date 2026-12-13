@@ -372,3 +372,20 @@ func TestSilentPartitionFractionFailsHealth(t *testing.T) {
 		t.Fatalf("status without a silent partition = %d, want 200", healthy.HTTPStatus)
 	}
 }
+
+// TestPartitionHealthMapsConnectionLatency proves the /health mapping carries the feed's measured
+// transport evidence onto the partition row.
+func TestPartitionHealthMapsConnectionLatency(t *testing.T) {
+	feed := &partitionKlineFeed{stats: []binancesdk.PartitionStat{{
+		ID: 4, Symbols: 2, HandlerP99BucketMs: 16, PongRTTP99Ms: 35,
+	}}}
+	app := &App{klineFeed: feed, klineScope: "binance:future"}
+
+	rows, ok := app.partitionHealth()
+	if !ok || len(rows) != 1 {
+		t.Fatalf("partition health = %v ok=%v, want one row", rows, ok)
+	}
+	if rows[0].HandlerP99BucketMs != 16 || rows[0].PongRTTP99Ms != 35 {
+		t.Fatalf("row = %+v, want handler bucket 16 and pong RTT 35", rows[0])
+	}
+}

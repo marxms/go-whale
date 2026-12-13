@@ -115,3 +115,40 @@ func TestHealthReportExposesPartitionFramesReconnects(t *testing.T) {
 		t.Fatalf("partitions without a probe = %+v, want none", absent.Partitions)
 	}
 }
+
+// TestHealthReportExposesPartitionLatency proves the network-hardening evidence reaches the
+// operator as additive JSON on the existing partition rows: the data-handler p99 bucket and the
+// pong round-trip p99, both in milliseconds.
+func TestHealthReportExposesPartitionLatency(t *testing.T) {
+	report := health.NewAggregator(health.Probes{
+		Partitions: func() ([]health.PartitionHealth, bool) {
+			return []health.PartitionHealth{{
+				ID: 3, Symbols: 40,
+				HandlerP99BucketMs: 8, PongRTTP99Ms: 42,
+			}}, true
+		},
+	}).Evaluate()
+
+	if len(report.Partitions) != 1 {
+		t.Fatalf("partitions = %+v, want one row", report.Partitions)
+	}
+	row := report.Partitions[0]
+	if row.HandlerP99BucketMs != 8 || row.PongRTTP99Ms != 42 {
+		t.Fatalf("row = %+v, want handler bucket 8 and pong RTT 42", row)
+	}
+
+	payload, err := json.Marshal(row)
+	if err != nil {
+		t.Fatalf("marshal partition row: %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(payload, &raw); err != nil {
+		t.Fatalf("decode partition row: %v", err)
+	}
+	if got := raw["handler_p99_bucket_ms"]; got != float64(8) {
+		t.Fatalf("JSON handler_p99_bucket_ms = %v, want 8", got)
+	}
+	if got := raw["pong_rtt_p99_ms"]; got != float64(42) {
+		t.Fatalf("JSON pong_rtt_p99_ms = %v, want 42", got)
+	}
+}

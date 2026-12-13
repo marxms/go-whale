@@ -126,6 +126,10 @@ func (a *App) buildStorage(cfg config.Config, tfReg *candle.TimeframeRegistry, m
 				// Standing cold DATA-completeness invariant (closes the +20h blind spot).
 				a.coldCompleteness = engine.NewColdCompletenessMonitor(qdbStore, redisStore, tfReg, 0, a.log)
 				a.coldCompleteness.SetMetrics(a.engineMetrics)
+				// A parent's mark is its children's claim: reconcile the last closed parent of
+				// every derived TF on the same 5m fleet walk, so an orphaned mark cannot keep
+				// silencing the decision that reads exactly that bucket.
+				a.coldCompleteness.SetDerivedReconciler(a.candleEngine.ReconcileDerivedMarks)
 			}
 		}
 	}

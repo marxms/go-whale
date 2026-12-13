@@ -75,7 +75,29 @@ func (r *MemoryRetryScheduler) Stop() {
 	}
 }
 
+// retryIdentity is the repair identity shared by the scheduler (dedupe) and the drain
+// (coalescing): scope|symbol for a bulk job, plus timeframe|bucket for a targeted repair. One
+// identity, one pending entry.
+func retryIdentity(job BackfillRetryJob) string {
+	key := job.ExchangeID + ":" + job.MarketType + "|" + job.Symbol
+	if job.TargetedBucket > 0 && job.TargetedTimeframe != "" {
+		key += "|" + job.TargetedTimeframe + "|" + strconv.FormatInt(job.TargetedBucket, 10)
+	}
+	return key
+}
+
 // Schedule adds a failed job to the retry queue with exponential backoff.
+//
+// AT MOST ONE PENDING ENTRY PER REPAIR IDENTITY. Several paths report the same failure (per-
+// timeframe retries, the confirmation read, the bounded window), and every call used to append
+// AND log: production emitted 34.352 "retry scheduled" lines for 3.221 jobs, the same
+// job/attempt appearing 252 times in one millisecond. The identity is exactly the one the drain
+// coalesces by, so the queue can never hold two entries the drain would have to merge.
+//
+// A duplicate collapses into the existing entry: the higher Attempt wins, the earliest
+// NextRetryAt is kept, and no second log line is emitted. A higher attempt is a state change and
+// logs exactly once. The identity is freed by the drain (the entry leaves the queue), so a later
+// genuine failure schedules again.
 func (r *MemoryRetryScheduler) Schedule(job BackfillRetryJob) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -97,7 +119,50 @@ func (r *MemoryRetryScheduler) Schedule(job BackfillRetryJob) {
 	}
 	job.NextRetryAt = time.Now().Add(delay)
 
-	r.queue = append(r.queue, job)
+	key := retryIdentity(job)
+	if index := r.queueIndexLocked(key); index >= 0 {
+		existing := r.queue[index]
+		window := existing.window.merge(job.window)
+		if job.Attempt > existing.Attempt {
+			// A higher attempt supersedes the entry and is the ONE log line for this progression.
+			// Keep the earliest deadline so a retry that is already due is not delayed.
+			if existing.NextRetryAt.Before(job.NextRetryAt) {
+				job.NextRetryAt = existing.NextRetryAt
+			}
+			job.window = window
+			r.queue[index] = job
+			r.logScheduled(job)
+		} else {
+			// Same or lower attempt: fold in the earliest deadline and the window silently.
+			if job.NextRetryAt.Before(existing.NextRetryAt) {
+				existing.NextRetryAt = job.NextRetryAt
+			}
+			existing.window = window
+			r.queue[index] = existing
+		}
+	} else {
+		r.queue = append(r.queue, job)
+		r.logScheduled(job)
+	}
+
+	if r.pending.CompareAndSwap(false, true) {
+		go r.processLoop()
+	}
+}
+
+// queueIndexLocked returns the index of the pending entry with this repair identity, or -1.
+// Caller holds r.mu.
+func (r *MemoryRetryScheduler) queueIndexLocked(key string) int {
+	for i := range r.queue {
+		if retryIdentity(r.queue[i]) == key {
+			return i
+		}
+	}
+	return -1
+}
+
+// logScheduled emits the ONE accepted-schedule line for an identity.
+func (r *MemoryRetryScheduler) logScheduled(job BackfillRetryJob) {
 	logger.OrDiscard(r.log).Warn("gap recovery retry scheduled",
 		"attempt", job.Attempt,
 		"max_attempts", RetryMaxAttempts,
@@ -105,11 +170,7 @@ func (r *MemoryRetryScheduler) Schedule(job BackfillRetryJob) {
 		"market_type", job.MarketType,
 		"symbol", job.Symbol,
 		"timeframe", job.Timeframe,
-		"retry_in", delay)
-
-	if r.pending.CompareAndSwap(false, true) {
-		go r.processLoop()
-	}
+		"retry_in", time.Until(job.NextRetryAt))
 }
 
 // processLoop drains due jobs every tick and re-enqueues them via the wired
@@ -150,6 +211,22 @@ func (r *MemoryRetryScheduler) processLoop() {
 	}
 }
 
+// PendingTargetedRetries is a read-only snapshot of the targeted repairs still waiting in the
+// retry queue. It exists for the recovery projection: a failed targeted repair is still owed,
+// and its NextRetryAt is the nextAttemptAt the operator needs. The queue is not modified.
+func (r *MemoryRetryScheduler) PendingTargetedRetries() []BackfillRetryJob {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	out := make([]BackfillRetryJob, 0, len(r.queue))
+	for _, job := range r.queue {
+		if job.TargetedBucket > 0 && job.TargetedTimeframe != "" {
+			out = append(out, job)
+		}
+	}
+	return out
+}
+
 // processReadyOnce drains every job whose NextRetryAt has elapsed and hands it
 // back to the worker pipeline via the re-enqueue callback (the N1 fix; was
 // log-and-drop). Due jobs are coalesced by symbol so a symbol with several
@@ -166,10 +243,7 @@ func (r *MemoryRetryScheduler) processReadyOnce(now time.Time) {
 			remaining = append(remaining, job)
 			continue
 		}
-		key := job.ExchangeID + ":" + job.MarketType + "|" + job.Symbol
-		if job.TargetedBucket > 0 && job.TargetedTimeframe != "" {
-			key += "|" + job.TargetedTimeframe + "|" + strconv.FormatInt(job.TargetedBucket, 10)
-		}
+		key := retryIdentity(job)
 		if existing, ok := dedup[key]; ok {
 			window := existing.window.merge(job.window)
 			if job.Attempt > existing.Attempt {

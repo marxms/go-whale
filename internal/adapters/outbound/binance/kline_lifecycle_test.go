@@ -12,20 +12,20 @@ import (
 	"github.com/marxms/go-whale/internal/candle"
 )
 
-func TestTransportFaultsEscalateAfterThree(t *testing.T) {
+// A partition's transport faults are healed by redialing THAT partition. They must never request
+// a fleet restart, which would close the healthy sisters and mark their symbols for a fault that
+// was not theirs. Only a terminal attach failure or a closed lifecycle may.
+func TestPartitionFaultsDoNotRequestAFleetRestart(t *testing.T) {
 	feed := NewKlineFeed(context.Background(), "binance", "future", "5m", func(string, candle.Candle) {})
 	defer feed.Stop()
 	partition := fabricatedPartition(0, time.Second, "AAA/USDT")
 	feed.parts = []*klinePartition{partition}
 
-	partition.faults.Add(1)
-	partition.faults.Add(1)
-	if feed.NeedsRestart() {
-		t.Fatal("two consecutive faults must not restart the feed")
-	}
-	partition.faults.Add(1)
-	if !feed.NeedsRestart() {
-		t.Fatal("three consecutive faults must restart the feed")
+	for faults := 1; faults <= 10; faults++ {
+		partition.faults.Add(1)
+		if feed.NeedsRestart() {
+			t.Fatalf("%d consecutive partition faults requested a fleet restart", faults)
+		}
 	}
 }
 
@@ -60,8 +60,8 @@ func TestASisterFrameDoesNotClearAPartitionFaults(t *testing.T) {
 	if got := dead.faults.Load(); got != 3 {
 		t.Fatalf("dead partition faults = %d after a sister frame, want 3", got)
 	}
-	if !feed.NeedsRestart() {
-		t.Fatal("a partition past the fault threshold must still request a restart")
+	if feed.NeedsRestart() {
+		t.Fatal("a sister's frame must not turn the dead partition's fault into a fleet restart")
 	}
 }
 
