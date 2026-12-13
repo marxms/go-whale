@@ -282,3 +282,57 @@ func TestRestartPartitionRejectsAnUnknownPartition(t *testing.T) {
 		t.Fatal("an unknown partition id must not be accepted silently")
 	}
 }
+
+// Regression: a failed partition redial latched the whole feed terminal, which forced the owner
+// to restart the fleet and close the healthy sisters. The victim must keep its id and members so
+// the owner can retry THAT partition, and a failed dial must not set a process-wide terminal state.
+func TestFailedPartitionRedialKeepsTheSamePartitionRetryable(t *testing.T) {
+	server, _ := newMarketWSServer(t, func(conn *websocket.Conn, _ *http.Request, _ int) {
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+	feed := NewKlineFeed(context.Background(), "binance", "future", "5m", func(string, candle.Candle) {})
+	feed.wsBasePath = wsServerURL(server)
+	defer feed.Stop()
+	// Every dial now fails fast; the partition must stay retryable instead of latching.
+	server.Close()
+
+	victim := fabricatedPartition(7, 90*time.Second, "AAA/USDT")
+	victim.ctx, victim.cancel = context.WithCancel(context.Background())
+	sister := fabricatedPartition(8, time.Second, "BBB/USDT")
+	sister.ctx, sister.cancel = context.WithCancel(context.Background())
+	feed.parts = []*klinePartition{victim, sister}
+	feed.membership["AAA/USDT"] = victim
+	feed.membership["BBB/USDT"] = sister
+
+	if err := feed.RestartPartition(7); err == nil {
+		t.Fatal("a dial against a closed endpoint unexpectedly succeeded")
+	}
+	if feed.NeedsRestart() {
+		t.Fatal("a failed partition redial latched the whole feed terminal")
+	}
+
+	feed.mu.Lock()
+	parts := append([]*klinePartition(nil), feed.parts...)
+	feed.mu.Unlock()
+	if len(parts) != 2 {
+		t.Fatalf("partitions after a failed redial = %d, want the victim kept for retry plus the sister", len(parts))
+	}
+	if parts[0] != sister && parts[1] != sister {
+		t.Fatal("the healthy sister was replaced by the failed redial")
+	}
+	if sister.ctx.Err() != nil {
+		t.Fatal("the healthy sister's connection was cancelled")
+	}
+	if got := feed.membership["AAA/USDT"]; got != victim {
+		t.Fatal("the victim's members lost their partition identity after a failed redial")
+	}
+
+	// The SAME id must be accepted again: this is the retry path the owner drives, forever.
+	if err := feed.RestartPartition(7); err == nil {
+		t.Fatal("the retry redial against a closed endpoint unexpectedly succeeded")
+	}
+}

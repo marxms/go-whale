@@ -135,7 +135,19 @@ type Candle struct {
 	// remove. Telemetry, not contract.
 	SideUnknownCount int64
 	LateTradeCount   int64
-	HasGap           bool
+	// Final is the venue's own statement that the frame that produced this candle was the LAST one
+	// for its bucket (Binance's "x": true). It is PRODUCER-SIDE state, never wire nor persisted: it
+	// describes how a frame was delivered, not a property of the market, and a candle read back
+	// from storage cannot prove it. The close transition reads it to decide whether the running
+	// total we hold is the whole bucket or merely the last part of it we heard.
+	Final bool
+	// FinalKnown reports whether the producer of this candle ACTUALLY KNEW whether its frame was
+	// final. Only the live venue stream sets it. A candle restored from storage, seeded or repaired
+	// carries false: `Final` is not persisted, and absence of an x=true frame there proves nothing.
+	// The close transition may only mark a bucket on missing finality when this is true — otherwise
+	// every warm boot would mark the last stored bucket of every symbol.
+	FinalKnown bool
+	HasGap     bool
 	// GapKind says why the bucket is marked. A volume-only gap leaves OHLC exact, so a derived
 	// parent may be rebuilt from it; a provisional value may be wrong in the prices too.
 	GapKind GapKind

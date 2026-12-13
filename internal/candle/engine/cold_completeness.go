@@ -49,6 +49,12 @@ type ColdCompletenessMonitor struct {
 	gap            gapEnqueuer
 	lastGapEnqueue map[[2]string]time.Time
 	now            func() time.Time
+
+	// reconcile rebuilds the last closed marked parent of every derived TF from its children.
+	// The scan already walks the active fleet on a 5m cadence, so hosting it here costs no new
+	// goroutine and no second enumeration of the subscriptions. It returns how many parents it
+	// rebuilt so the pass can log one line instead of one per symbol.
+	reconcile func(exchange, marketType, symbol string, nowMs int64) int
 }
 
 // ColdGapEnqueueWindow bounds the backfill a detected interior gap triggers. It covers the
@@ -96,6 +102,12 @@ type targetedGapEnqueuer interface {
 
 // SetGapEnqueuer injects the backfill seam. The composition root calls it before Start.
 func (m *ColdCompletenessMonitor) SetGapEnqueuer(g gapEnqueuer) { m.gap = g }
+
+// SetDerivedReconciler injects the derived-parent reconciliation seam. The composition root
+// calls it before Start; a nil reconciler leaves the scan unchanged.
+func (m *ColdCompletenessMonitor) SetDerivedReconciler(fn func(exchange, marketType, symbol string, nowMs int64) int) {
+	m.reconcile = fn
+}
 
 // SetMetrics injects the observability port. The composition root calls it before Start.
 func (m *ColdCompletenessMonitor) SetMetrics(metrics Metrics) { m.metrics = metrics }
@@ -148,6 +160,22 @@ func (m *ColdCompletenessMonitor) scanOnce(ctx context.Context) error {
 	symbols, err := m.lister.GetAllActiveSymbols(ctx)
 	if err != nil {
 		return err
+	}
+
+	// A derived parent's mark is its children's claim. Reconcile the last closed parent of every
+	// derived TF before measuring, so a mark whose children were all repaired (or that was
+	// imported marked from the durable store at boot) does not keep silencing the decisions that
+	// read exactly that bucket.
+	if m.reconcile != nil {
+		nowMs := m.now().UnixMilli()
+		reconciled := 0
+		for _, s := range symbols {
+			reconciled += m.reconcile(s.Exchange, s.MarketType, s.Symbol, nowMs)
+		}
+		if reconciled > 0 {
+			logger.OrDiscard(m.log).Info("cold completeness: derived parent marks reconciled",
+				"parents", reconciled, "symbols", len(symbols))
+		}
 	}
 
 	// Distinct (exchange, market_type) scopes AND their symbol counts. The count is the

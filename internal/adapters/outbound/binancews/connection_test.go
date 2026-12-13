@@ -256,3 +256,51 @@ func TestCloseHandshakeResponseClosesBody(t *testing.T) {
 	closeHandshakeResponse(nil)
 	closeHandshakeResponse(&http.Response{})
 }
+
+// TestDispatchToTimesOnlyTheDataHandler proves the frame-path measurement lands where the
+// evidence needs it: the registered DATA handler. Order and payload behavior are unchanged, and a
+// handler that blocks for milliseconds lands in a bucket at or above its duration.
+func TestDispatchToTimesOnlyTheDataHandler(t *testing.T) {
+	t.Parallel()
+
+	c := NewConnection(0, "ws://127.0.0.1:1")
+	var got []string
+	c.handlers["btcusdt@aggTrade"] = func(data []byte) {
+		time.Sleep(5 * time.Millisecond)
+		got = append(got, string(data))
+	}
+
+	c.dispatchTo("btcusdt@aggTrade", []byte("one"))
+	c.dispatchTo("btcusdt@aggTrade", []byte("two"))
+
+	if len(got) != 2 || got[0] != "one" || got[1] != "two" {
+		t.Fatalf("dispatch order or payload changed: %v", got)
+	}
+	if p99 := c.HandlerP99BucketMs(); p99 < 8 {
+		t.Fatalf("handler p99 bucket = %d ms, want at least 8 for a 5 ms handler", p99)
+	}
+}
+
+// TestControlFramesAreNotTimed proves the measurement never wraps gorilla's control-frame
+// handling: a venue ping does not touch the data-handler histogram.
+func TestControlFramesAreNotTimed(t *testing.T) {
+	t.Parallel()
+
+	server := newWSServer(t, func(conn *websocket.Conn, _ *http.Request) {
+		_ = conn.WriteControl(websocket.PingMessage, []byte("venue-ping"), time.Now().Add(time.Second))
+		<-time.After(150 * time.Millisecond)
+	})
+	c := NewConnection(0, wsURL(server))
+	if err := c.Connect(context.Background(), nil); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && c.pings.Load() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := c.handlerLatency.total.Load(); got != 0 {
+		t.Fatalf("data-handler samples = %d after only a control frame, want 0", got)
+	}
+}

@@ -38,11 +38,6 @@ import (
 // the first and close is the last. A single @kline_5m per symbol is therefore a sufficient source
 // for all eight, and the stream count follows the same rule as @aggTrade rather than multiplying
 // by the number of timeframes.
-// klineFaultRestartThreshold is how many consecutive transport errors escalate
-// from a socket reconnect to a full feed restart. A single read timeout is not
-// enough: the transport reconnects in place and a frame clears the count.
-const klineFaultRestartThreshold = 3
-
 // klineFirstFrameDeadline is how long a started feed may run without a single
 // frame before it is treated as a configuration failure. A wrong route or
 // stream class never delivers, and redialing it only repeats the outage.
@@ -177,6 +172,13 @@ type PartitionStat struct {
 	LastCloseDialAge   time.Duration
 	LastCloseStreams   int
 	LastCloseSisterAge time.Duration
+	// HandlerP99BucketMs is the upper bound (ms) of the p99 data-handler duration bucket for this
+	// partition's connection; zero before the first frame. A handler slow enough to block the
+	// reader turns into unread frames and a pong timeout the socket did not cause.
+	HandlerP99BucketMs int64
+	// PongRTTP99Ms is the p99 pong round trip (ms) over this partition's bounded ring; zero before
+	// the first answered ping.
+	PongRTTP99Ms int64
 }
 
 // Mute discards a symbol's frames and retains the socket while other symbols use it.
@@ -311,20 +313,12 @@ func NewKlineFeed(parent context.Context, exchange, marketType, interval string,
 	return feed
 }
 
-// NeedsRestart reports a closed lifecycle or a latched transport failure.
+// NeedsRestart reports a closed lifecycle or a failure that retrying THIS feed cannot fix, such
+// as a dial that never attached the fleet. An ordinary partition fault is NOT one of those: the
+// owner redials that partition in place and must never restart the healthy sisters for it.
 // Stop is terminal for this instance; the owner must construct a fresh feed.
 func (f *KlineFeed) NeedsRestart() bool {
-	if f.terminal.Load() || f.ctx.Err() != nil {
-		return true
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, p := range f.parts {
-		if p.faults.Load() >= klineFaultRestartThreshold {
-			return true
-		}
-	}
-	return false
+	return f.terminal.Load() || f.ctx.Err() != nil
 }
 
 // noteFrame clears the consecutive-fault count: the transport proved it can
@@ -421,6 +415,8 @@ func (f *KlineFeed) PartitionStats() []PartitionStat {
 			LastCloseDialAge:   evidence.dialAge,
 			LastCloseStreams:   evidence.streams,
 			LastCloseSisterAge: evidence.sisterAge,
+			HandlerP99BucketMs: part.client.HandlerP99BucketMs(),
+			PongRTTP99Ms:       part.client.PongRTTP99Ms(),
 		})
 	}
 	return out
@@ -601,9 +597,9 @@ func (f *KlineFeed) FaultedPartition(maxAgeSeconds float64) (PartitionStat, []st
 // its connection, its counters and its clock. The victim is matched by the id and removed by
 // identity; if two live partitions ever share an id the call refuses instead of guessing, because
 // guessing is exactly what removed a sister in production. The first re-dialed partition keeps the victim's id
-// (now free); any additional split part gets a fresh id, so no live connection shares an id. On a dial failure the feed
-// latches terminal, so the owner falls back to the fleet restart instead of leaving those symbols
-// with no producer.
+// (now free); any additional split part gets a fresh id, so no live connection shares an id. On a
+// dial failure the victim is kept as the retryable placeholder for that id: the owner retries THIS
+// partition later, and no process-wide latch is set.
 func (f *KlineFeed) RestartPartition(id int) error {
 	f.opMu.Lock()
 	defer f.opMu.Unlock()
@@ -649,7 +645,13 @@ func (f *KlineFeed) RestartPartition(id int) error {
 
 	opened, attached, err := f.dial(members, id)
 	if err != nil {
-		f.terminal.Store(true)
+		// The id and its members survive the failed dial so the owner can retry THIS partition
+		// instead of latching the whole feed. The victim is already closed; keeping it in the set
+		// is what makes the same id live again for RestartPartition.
+		f.mu.Lock()
+		f.parts = append(f.parts, victim)
+		f.mu.Unlock()
+		f.registerMembership([]*klinePartition{victim})
 		return err
 	}
 	for _, part := range opened {
@@ -987,6 +989,10 @@ func toVenueCandle(event klineEvent) (candle.Candle, bool) {
 	if event.EventTime != nil {
 		eventAt = *event.EventTime
 	}
+	// Finality is the venue's own statement that this frame is the last for its bucket. Absent
+	// `x` means the venue did not say, and a bucket whose final frame never arrives is short —
+	// so absence and false are both "not final".
+	final := k.Closed != nil && *k.Closed
 	return candle.NormalizeOHLC(candle.Candle{
 		Timestamp:       *k.OpenTime,
 		Open:            open,
@@ -997,6 +1003,10 @@ func toVenueCandle(event klineEvent) (candle.Candle, bool) {
 		TakerBuyVolume:  buy,
 		TakerSellVolume: sell,
 		KlineEventAt:    eventAt,
-		Source:          string(redisstore.CandleMergeSourceWSKline),
+		Final:           final,
+		// The frame is live, so we know whether the venue closed the bucket — including when it
+		// did not say (absent x is known-not-final, not unknown).
+		FinalKnown: true,
+		Source:     string(redisstore.CandleMergeSourceWSKline),
 	}), true
 }

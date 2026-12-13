@@ -75,6 +75,11 @@ type PartitionHealth struct {
 	LastCloseDialAgeMs   int64  `json:"last_close_dial_age_ms"`
 	LastCloseStreams     int    `json:"last_close_streams"`
 	LastCloseSisterAgeMs int64  `json:"last_close_sister_age_ms"`
+	// Network-hardening evidence, additive on every partition row: the p99 DATA-handler duration
+	// bucket (upper bound, ms; control frames are handled by gorilla and excluded) and the p99
+	// pong round trip (ms) from our ping to its pong. Zero means no sample yet.
+	HandlerP99BucketMs int64 `json:"handler_p99_bucket_ms"`
+	PongRTTP99Ms       int64 `json:"pong_rtt_p99_ms"`
 }
 
 // ComponentState is the per-component verdict. "absent" means the component is not

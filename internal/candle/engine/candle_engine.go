@@ -38,14 +38,20 @@ type CandleEngine struct {
 
 	// onRevised is fired when an already-closed bucket is corrected in place. See
 	// OnCandleRevised for why it is not the close callback.
-	onRevised     func(key CompositeKey, candle candle.Candle)
-	onSeedRevised func(key CompositeKey, candle candle.Candle)
-	onSeedGap     func(key CompositeKey, timestamp int64)
-	derivedScopes map[string]string
-	listingFloors map[string]int64
-	seedDirty     map[CompositeKey]map[int64]uint64
-	seedDirtyLost map[CompositeKey]bool
-	seedRevision  uint64
+	onRevised            func(key CompositeKey, candle candle.Candle)
+	onSeedRevised        func(key CompositeKey, candle candle.Candle)
+	onSeedGap            func(key CompositeKey, timestamp int64)
+	onRepairConfirm      func(key CompositeKey, timestamp int64)
+	onClosedBucketMarked func(key CompositeKey, timestamp int64)
+	derivedScopes        map[string]string
+	listingFloors        map[string]int64
+	seedDirty            map[CompositeKey]map[int64]uint64
+	seedDirtyLost        map[CompositeKey]bool
+	seedRevision         uint64
+	// seedGapReported is the last bucket a seed reported for a key. A repeated seed of the same
+	// stored series must not reschedule the same repair; the manager deduplicates the enqueue as
+	// well, but the engine should not emit the event repeatedly.
+	seedGapReported map[CompositeKey]int64
 
 	log *slog.Logger
 
@@ -89,6 +95,7 @@ func NewCandleEngine(bufferSizes map[string]int, logs ...*slog.Logger) *CandleEn
 		listingFloors:       make(map[string]int64),
 		seedDirty:           make(map[CompositeKey]map[int64]uint64),
 		seedDirtyLost:       make(map[CompositeKey]bool),
+		seedGapReported:     make(map[CompositeKey]int64),
 	}
 }
 
@@ -155,6 +162,30 @@ func (ce *CandleEngine) OnSeedGap(fn func(key CompositeKey, timestamp int64)) {
 	ce.mu.Lock()
 	defer ce.mu.Unlock()
 	ce.onSeedGap = fn
+}
+
+// OnRepairConfirmationNeeded requests the SECOND, independent settled REST read of a bucket whose
+// first repair left it marked incomplete. A single read settles the value; it cannot clear its own
+// mark, because it is exactly the reconstruction the mark distrusts. The callback fires outside
+// the engine lock.
+func (ce *CandleEngine) OnRepairConfirmationNeeded(fn func(key CompositeKey, timestamp int64)) {
+	ce.mu.Lock()
+	defer ce.mu.Unlock()
+	ce.onRepairConfirm = fn
+}
+
+// OnClosedBucketMarked requests a targeted post-close repair when a bucket CLOSES carrying a mark.
+//
+// A bucket that was open when the boot/seed repair ran never received an authoritative closed
+// total — the snapshot merge is non-authoritative by design — so it kept the mark. When it closes,
+// its ancestors are rebuilt but nothing re-reads the bucket itself unless a live final frame
+// arrives; a symbol whose final frame is lost stays provisional forever. The close is the first
+// instant a settled read can prove it, so the request is made here. The callback fires outside
+// the engine lock and on BOTH close paths: the native frame transition and the derived parent push.
+func (ce *CandleEngine) OnClosedBucketMarked(fn func(key CompositeKey, timestamp int64)) {
+	ce.mu.Lock()
+	defer ce.mu.Unlock()
+	ce.onClosedBucketMarked = fn
 }
 
 // bufferSize returns the configured size for a timeframe.
@@ -311,6 +342,14 @@ func (ce *CandleEngine) UpdateCandle(exchange, marketType, symbol, tf string, c 
 
 	var closeFn func()
 	var revisedFn func()
+	// repairTS is the closed bucket whose mark needs to reach the derived ancestors. It is acted
+	// on AFTER ce.mu is released: RepairAncestors itself takes the lock.
+	var repairTS int64
+	var repairNeeded bool
+	// closedMarkedFn is armed for a bucket that closes carrying a mark. The post-close settled
+	// read is the only way to prove such a bucket once it can no longer receive a final frame.
+	var closedMarkedFn func(CompositeKey, int64)
+	var closedMarkedTS int64
 
 	ce.mu.Lock()
 
@@ -402,10 +441,31 @@ func (ce *CandleEngine) UpdateCandle(exchange, marketType, symbol, tf string, c 
 
 	case c.Timestamp > latest.Timestamp:
 		// New bucket — the previous candle is now closed.
+		closedCandle := latest
+		// A venue kline is a RUNNING TOTAL. When the next bucket arrives and no final frame ever
+		// settled the previous one, the last total we hold is permanently short: the venue never
+		// resends a finished bucket. The mark promises nothing about the prices, because the
+		// prices we hold are frozen at the last partial reading.
+		//
+		// ONLY A LIVE OBSERVATION MAY CONVICT. A bucket restored from storage has FinalKnown=false
+		// because `x` is not persisted, and its silence must not be read as a missing final frame
+		// — that marked every symbol on the first bucket after a restart.
+		if latest.Source == string(candle.CandleMergeSourceWSKline) && latest.FinalKnown && !latest.Final {
+			closedCandle.HasGap = true
+			closedCandle.GapKind = candle.GapUnknown
+			// Store the marked bucket BEFORE the new one is pushed. The ancestor repair below
+			// folds FROM THE BUFFER, so the fold must read this child as marked.
+			buf.SetLatest(closedCandle)
+		}
 		// Copy closed candle data and defer callback to after lock release.
 		if ce.onClose != nil {
-			closedCopy := latest
-			closeFn = func() { ce.onClose(key, closedCopy) }
+			closeFn = func() { ce.onClose(key, closedCandle) }
+		}
+		if closedCandle.HasGap {
+			repairTS = closedCandle.Timestamp
+			repairNeeded = true
+			closedMarkedFn = ce.onClosedBucketMarked
+			closedMarkedTS = closedCandle.Timestamp
 		}
 		// Clean up the gap-recovery marker for the old bucket (prevents a memory leak).
 		oldBucketKey := fmt.Sprintf("%s:%s:%s:%s:%d", exchange, marketType, symbol, tf, latest.Timestamp)
@@ -438,6 +498,18 @@ func (ce *CandleEngine) UpdateCandle(exchange, marketType, symbol, tf string, c 
 	if closeFn != nil {
 		closeFn()
 	}
+	// A closed bucket that carries a mark was folded into its parents while it still looked
+	// complete. Repair them now that the lock is released — FoldUp takes ce.mu itself, so doing
+	// this under the lock would deadlock. A final frame for the same bucket never reaches the
+	// close transition, so only a genuinely unsettled bucket gets here.
+	if repairNeeded {
+		ce.RepairAncestors(exchange, marketType, tf, []MarkedGap{{Symbol: symbol, Timestamp: repairTS}})
+	}
+	// The bucket just left the head, so a settled read can prove it from now on. Request that
+	// read now; waiting for a final frame is what left buckets marked forever after a boot.
+	if closedMarkedFn != nil {
+		closedMarkedFn(key, closedMarkedTS)
+	}
 	if revisedFn != nil {
 		revisedFn()
 	}
@@ -448,11 +520,17 @@ func (ce *CandleEngine) UpdateCandle(exchange, marketType, symbol, tf string, c 
 // the bucket gap-recovered so unknown-provenance payloads cannot be summed onto it.
 func (ce *CandleEngine) SeedCurrentBucketCandle(exchange, marketType, symbol, tf string, c candle.Candle) {
 	key := CompositeKey{exchange, marketType, symbol, tf}
-	now := time.Now().UnixMilli()
 
 	ce.mu.Lock()
 	defer ce.mu.Unlock()
 
+	ce.seedCurrentBucketLocked(key, c, time.Now().UnixMilli())
+}
+
+// seedCurrentBucketLocked is the body of SeedCurrentBucketCandle, shared with ApplyRepair so the
+// open bucket has ONE merge rule. Caller MUST hold ce.mu. It returns the record the bucket holds
+// afterwards (unchanged when a merge would only touch bookkeeping).
+func (ce *CandleEngine) seedCurrentBucketLocked(key CompositeKey, c candle.Candle, now int64) candle.Candle {
 	buf := ce.getOrCreate(key)
 	latest, hasLatest := buf.PeekLatest()
 
@@ -462,21 +540,50 @@ func (ce *CandleEngine) SeedCurrentBucketCandle(exchange, marketType, symbol, tf
 		}
 		c.LastUpdate = now
 		buf.Push(c)
-		return
+		return c
 	}
 
+	var applied candle.Candle
 	switch {
 	case c.Timestamp == latest.Timestamp:
 		// Same bucket: MAX merge, since REST candles carry totals, not deltas. The venue owns
 		// this bucket and gap recovery has nothing to add, so a bare return is correct here —
-		// this function releases the lock with defer, unlike its sibling in UpdateCandle.
+		// the caller releases the lock with defer, unlike its sibling in UpdateCandle.
 		if candle.VenueHasSpoken(latest, c) {
-			return
+			return latest
+		}
+
+		// A BUCKET THE WALL CLOCK HAS CLOSED IS SETTLED BY THE EXCHANGE'S OWN RECORD.
+		//
+		// The snapshot merge below is right for a bucket still receiving trades: the REST total
+		// and the live accumulation OVERLAP, so replacing would discard the tail. Once the bucket
+		// can no longer trade AND the response has settled, the record IS the bucket, and a MAX
+		// merge can preserve a price the venue never reported (a stale close, an over-wide high) —
+		// which the confirming read then can never match. Repair totals take the seed union, which
+		// also carries the rule that clears a mark two independent settled reads agree on.
+		tfMs, _ := candle.ParseTimeframeMs(key.Timeframe)
+		if candle.IsAuthoritativeClosedTotal(c, tfMs, now) {
+			merged := candle.UnionSeedInto(latest, c, tfMs, now)
+			if sameRepairRecord(latest, merged) {
+				applied = latest
+				break
+			}
+			buf.SetLatest(merged)
+			applied = merged
+			break
 		}
 
 		// As in UpdateCandle: the trio is elected atomically, a total is elected rather than
 		// added, and a merge never subtracts local bookkeeping. See candle.MergeOpenSnapshot.
-		buf.SetLatest(candle.MergeOpenSnapshot(latest, c, now))
+		merged := candle.MergeOpenSnapshot(latest, c, now)
+		if sameRepairRecord(latest, merged) {
+			// The merge would only move bookkeeping; leave the record untouched so a repeated
+			// snapshot stays idempotent.
+			applied = latest
+			break
+		}
+		buf.SetLatest(merged)
+		applied = merged
 
 	case c.Timestamp > latest.Timestamp:
 		// New bucket. The candle is pushed as received; no cross-bucket level is carried here.
@@ -485,15 +592,23 @@ func (ce *CandleEngine) SeedCurrentBucketCandle(exchange, marketType, symbol, tf
 		}
 		c.LastUpdate = now
 		buf.Push(c)
+		applied = c
 
 	default:
 		// Historical — delegate to the source-dispatched merge.
-		ce.mergeHistorical(key, buf, c, now)
+		if corrected := ce.mergeHistorical(key, buf, c, now); corrected != nil {
+			applied = *corrected
+		} else if stored := candle.FindByTimestamp(buf, c.Timestamp); stored != nil {
+			applied = *stored
+		} else {
+			applied = c
+		}
 	}
 
 	// Mark this bucket as gap-recovered so a later unknown-provenance payload cannot be summed.
-	bucketKey := fmt.Sprintf("%s:%s:%s:%s:%d", exchange, marketType, symbol, tf, c.Timestamp)
+	bucketKey := fmt.Sprintf("%s:%s:%s:%s:%d", key.Exchange, key.MarketType, key.Symbol, key.Timeframe, c.Timestamp)
 	ce.gapRecoveredBuckets[bucketKey] = struct{}{}
+	return applied
 }
 
 func (ce *CandleEngine) mergeHistorical(key CompositeKey, buf *candle.RingBuffer[candle.Candle], c candle.Candle, now int64) *candle.Candle {
@@ -616,13 +731,55 @@ func (ce *CandleEngine) seedCandles(exchange, marketType, symbol, tf string, see
 		}
 	}
 
+	// THE NEWEST MARKED BUCKET, NOT MERELY THE HEAD. A mark written by an older boot on the
+	// 2h/4h/1d/1w series is outside EnqueueBootGap's [last 5m, now] window, and nothing else asked
+	// ApplyRepair for it, so the first settled read and its confirmation never ran and the mark
+	// stayed orphaned. The blockers measured in production sat BELOW a clean head (head 12:00
+	// clean; 1h 11:00, 2h 10:00, 4h 08:00 closed and provisional), so a head-only sweep would miss
+	// them again on the next boot. The seed sees the whole stored series: report the newest MARKED
+	// bucket, one per (symbol, timeframe). An unmarked series requests nothing, and the free
+	// below-head marks are not swept — a historical mark blocks no decision, and a sweep would
+	// burn REST for no gain.
+	var newestGap int64
+	if gapFn != nil && len(seedData) > 0 {
+		if buf := ce.buffers[key]; buf != nil {
+			for i := buf.Len() - 1; i >= 0; i-- {
+				if c, _ := buf.At(i); c.HasGap {
+					newestGap = c.Timestamp
+					break
+				}
+			}
+		}
+		// A repeated seed of the same stored series must not reschedule the same repair. The
+		// over-count rule below still fires on its own evidence; only the newest-marked scan is
+		// suppressed for the bucket it already reported.
+		if newestGap != 0 && ce.seedGapReported[key] == newestGap {
+			newestGap = 0
+		}
+		if newestGap != 0 {
+			if len(ce.seedGapReported) >= 8192 {
+				clear(ce.seedGapReported)
+			}
+			ce.seedGapReported[key] = newestGap
+		}
+	}
+
 	ce.mu.Unlock()
 	if len(affected) > 0 {
 		ce.repairSeedAncestors(exchange, marketType, symbol, tf, affected)
 	}
 	if gapFn != nil {
+		// The over-count rule may have requested this exact bucket already; one seed must not
+		// emit the same identity twice. Across seeds the manager deduplicates by bucket.
+		requestedNewest := false
 		for _, ts := range newGaps {
+			if ts == newestGap {
+				requestedNewest = true
+			}
 			gapFn(key, ts)
+		}
+		if newestGap != 0 && !requestedNewest {
+			gapFn(key, newestGap)
 		}
 	}
 
@@ -683,6 +840,44 @@ func (ce *CandleEngine) GetCandleByTimestamp(exchange, marketType, symbol, tf st
 		}
 	}
 	return nil
+}
+
+// HasBucket reports whether the ring retains the EXACT bucket for the key. It is the operator
+// re-proof admission check: a bucket outside the ring cannot be re-proved from memory, and the
+// caller must refuse the request rather than fabricate a buffer. Cheap: one RLock and a binary
+// search.
+func (ce *CandleEngine) HasBucket(exchange, marketType, symbol, tf string, timestamp int64) bool {
+	ce.mu.RLock()
+	defer ce.mu.RUnlock()
+	buf, ok := ce.buffers[CompositeKey{exchange, marketType, symbol, tf}]
+	if !ok {
+		return false
+	}
+	return candle.FindByTimestamp(buf, timestamp) != nil
+}
+
+// MarkOf returns one retained bucket's completeness mark, or false when the ring does not hold
+// it. Cheap under RLock; the inline operator proof uses it to report whether the two settled
+// reads cleared the mark.
+func (ce *CandleEngine) MarkOf(exchange, marketType, symbol, tf string, timestamp int64) (NewestBucketMark, bool) {
+	ce.mu.RLock()
+	defer ce.mu.RUnlock()
+	buf, ok := ce.buffers[CompositeKey{exchange, marketType, symbol, tf}]
+	if !ok {
+		return NewestBucketMark{}, false
+	}
+	c := candle.FindByTimestamp(buf, timestamp)
+	if c == nil {
+		return NewestBucketMark{}, false
+	}
+	return NewestBucketMark{
+		Symbol:    symbol,
+		Timeframe: tf,
+		Timestamp: c.Timestamp,
+		HasGap:    c.HasGap,
+		GapKind:   c.GapKind,
+		Cause:     c.GapCauseName(),
+	}, true
 }
 
 // SetRedisStore sets the optional Redis fallback for GetLatestTimestamp.

@@ -744,10 +744,16 @@ func (ts *TieredStore) coldWriteFloor(now time.Time) (time.Time, bool) {
 // holds. Below it the read costs more than the redundant writes.
 const coldDiffThreshold = 128
 
-// withoutExistingColdBuckets removes the bars the durable tier already stores. A repair whose
-// write budget expires mid-way used to restart from the head on every retry — the same ~800
-// bars re-admitted forever while the oldest ~150 of the block never arrived. With the diff,
-// each attempt starts where the tier actually is.
+// withoutExistingColdBuckets removes the bars the durable tier already stores UNCHANGED. A repair
+// whose write budget expires mid-way used to restart from the head on every retry — the same ~800
+// bars re-admitted forever while the oldest ~150 of the block never arrived. With the diff, each
+// attempt starts where the tier actually is.
+//
+// EXISTENCE IS NOT ENOUGH: a boot re-seeds the venue's history, and the earlier filter rewrote
+// every stored bucket just because the timestamp matched — the measured restart wave (~800
+// buckets x 8 TFs x 500 symbols) that saturated the WAL. The stored record is now COMPARED on the
+// fields the tier round-trips (OHLCV + taker): equal values are skipped, a correction is kept,
+// and an absent bucket is kept (a lost row is a hole the seed exists to heal).
 //
 // A failed read returns the batch UNCHANGED: not knowing what exists must never drop a bar.
 func (ts *TieredStore) withoutExistingColdBuckets(ctx context.Context, exchange, marketType, symbol, timeframe string, cs []candle.Candle) []candle.Candle {
@@ -781,13 +787,13 @@ func (ts *TieredStore) withoutExistingColdBuckets(ctx context.Context, exchange,
 	if len(rows) == 0 {
 		return cs
 	}
-	exists := make(map[int64]struct{}, len(rows))
+	stored := make(map[int64]candle.Candle, len(rows))
 	for _, c := range rows {
-		exists[c.Timestamp] = struct{}{}
+		stored[c.Timestamp] = c
 	}
 	out := make([]candle.Candle, 0, len(cs))
 	for _, c := range cs {
-		if _, ok := exists[c.Timestamp]; ok {
+		if current, ok := stored[c.Timestamp]; ok && candle.SameSeedPersistedValues(current, c) {
 			continue
 		}
 		out = append(out, c)

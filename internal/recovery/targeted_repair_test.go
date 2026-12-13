@@ -289,6 +289,74 @@ func TestProcess_TargetedBucketReachesTheFiller(t *testing.T) {
 	}
 }
 
+// TestEnqueueConfirmation_OneReadPerBucketAndSettled pins the bound on the confirming read: one
+// per marked bucket per episode, and never sooner than the settle delay so its REQUEST starts
+// after the first response arrived. A duplicate or overlapping request cannot clear the mark.
+func TestEnqueueConfirmation_OneReadPerBucketAndSettled(t *testing.T) {
+	t.Parallel()
+
+	m := NewManager(nil, 0, nil)
+	const bucket = int64(1_790_000_100_000)
+
+	m.EnqueueConfirmation("binance", "future", "BTC/USDT", "5m", bucket)
+	m.EnqueueConfirmation("binance", "future", "BTC/USDT", "5m", bucket)
+	if got := m.Stats().Enqueued; got != 1 {
+		t.Fatalf("same bucket enqueued %d confirmation reads, want 1 — the read must be bounded", got)
+	}
+
+	select {
+	case job := <-m.queue.ReadPriority():
+		if !job.Confirmation || job.TargetedBucket != bucket || job.TargetedTimeframe != "5m" {
+			t.Fatalf("confirmation job = %+v, want a targeted read of %d on 5m", job, bucket)
+		}
+		if job.Delay < TargetedSettleDelay {
+			t.Fatalf("confirmation delay = %v, want at least %v: a request that starts before the "+
+				"first response is not independent and cannot clear the mark", job.Delay, TargetedSettleDelay)
+		}
+		if !job.Priority {
+			t.Fatal("EnqueueConfirmation did not mark the read as priority")
+		}
+	default:
+		t.Fatal("confirmation read was not enqueued on the priority lane")
+	}
+
+	m.EnqueueConfirmation("binance", "future", "BTC/USDT", "5m", bucket+300_000)
+	if got := m.Stats().Enqueued; got != 2 {
+		t.Fatalf("a different bucket was suppressed: enqueued=%d, want 2", got)
+	}
+}
+
+// TestProcess_ConfirmationReadIsExactAndNeverRetried proves the confirming read stays a single
+// exact fetch. A targeted job normally retries when the exchange returns no target, but repeating
+// a confirmation is a THIRD read: it both breaks the bound and turns a mismatch into an endless
+// series of independent requests.
+func TestProcess_ConfirmationReadIsExactAndNeverRetried(t *testing.T) {
+	t.Parallel()
+
+	const tf = "1m"
+	target := candle.BucketTimestamp(time.Now().Add(-time.Hour).UnixMilli(), tf)
+	f := &capturingFiller{}
+	retries := &targetedRetryRecorder{}
+	m := newTestManager(f, newRecordingWriter(), nil)
+	m.retry = retries
+
+	m.process(t.Context(), 0, RecoveryJob{
+		ExchangeID: "binance", MarketType: "future", Symbol: "BTC/USDT",
+		TargetedTimeframe: tf, TargetedBucket: target, Confirmation: true,
+	})
+
+	if len(f.got) != 1 {
+		t.Fatalf("confirmation issued %d fills, want exactly 1", len(f.got))
+	}
+	req := f.got[0]
+	if req.Timeframe != tf || req.GapStart != target || req.UntilMs != target {
+		t.Errorf("confirmation request = %+v, want timeframe %s and exact interval [%d,%d]", req, tf, target, target)
+	}
+	if len(retries.jobs) != 0 {
+		t.Fatalf("confirmation scheduled %d retries, want none — a repeated read is a third read", len(retries.jobs))
+	}
+}
+
 // TestProcess_OrdinaryJobNeverSweepsHistory is the other half: a catch-up job must never turn
 // into a range fetch. Making every job targeted would re-fetch history on every reconnect, which
 // is the REST storm the materiality gate exists to prevent.

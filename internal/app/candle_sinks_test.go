@@ -12,6 +12,7 @@ import (
 	"github.com/marxms/go-whale/internal/adapters/outbound/questdb"
 	"github.com/marxms/go-whale/internal/candle"
 	"github.com/marxms/go-whale/internal/candle/engine"
+	"github.com/marxms/go-whale/internal/recovery"
 )
 
 type recordingHotWriter struct {
@@ -32,6 +33,76 @@ type recordingPublisher struct {
 func (p *recordingPublisher) Publish(_ context.Context, channel string, _ []byte) error {
 	p.channels = append(p.channels, channel)
 	return nil
+}
+
+// TestSeedNewestMarkedEnqueuesOneTargetedRepairAcrossSeeds proves the end-to-end bound: the seed
+// fold asks onSeedGap for the marked head, the composition root routes it to EnqueueTargetedBucket,
+// and the manager's per-bucket dedupe turns a SECOND seed in the same process into zero additional
+// enqueues. The engine may report the mark on every fold; the enqueue happens once.
+func TestSeedNewestMarkedEnqueuesOneTargetedRepairAcrossSeeds(t *testing.T) {
+	t.Parallel()
+
+	ce := engine.NewCandleEngine(nil)
+	m := recovery.NewManager(nil, 0, nil)
+	a := &App{candleEngine: ce, gapRecovery: m}
+	a.wireCandleSinks()
+
+	step := int64(5 * 60 * 1000)
+	base := candle.BucketTimestamp(time.Now().Add(-3*time.Hour).UnixMilli(), "15m")
+	batch := []candle.Candle{
+		{Timestamp: base, Open: 1, High: 2, Low: 0.5, Close: 1.5, Volume: 10, TakerBuyVolume: 6, TakerSellVolume: 4, Source: string(candle.CandleMergeSourceWSKline)},
+		{Timestamp: base + step, Open: 1, High: 2, Low: 0.5, Close: 1.5, Volume: 10, TakerBuyVolume: 6, TakerSellVolume: 4, Source: string(candle.CandleMergeSourceWSKline), HasGap: true, GapKind: candle.GapProvisional},
+	}
+
+	ce.SeedCandles("binance", "future", "SEEDWIRING/USDT", "5m", batch)
+	ce.SeedCandles("binance", "future", "SEEDWIRING/USDT", "5m", batch)
+
+	if got := m.Stats().Enqueued; got != 1 {
+		t.Fatalf("targeted enqueues = %d after two seeds of the same marked head, want 1 — the "+
+			"manager must deduplicate the bucket, not the seed", got)
+	}
+}
+
+// TestClosedMarkedBucketEnqueuesPostCloseRepairThroughTheSinks proves the post-close wiring end
+// to end. The bucket was already requested while open (the boot/seed path), so its normal dedupe
+// key is taken; the close must still produce a request, which is only possible because the
+// post-close phase has its own key.
+func TestClosedMarkedBucketEnqueuesPostCloseRepairThroughTheSinks(t *testing.T) {
+	t.Parallel()
+
+	ce := engine.NewCandleEngine(nil)
+	m := recovery.NewManager(nil, 0, nil)
+	a := &App{candleEngine: ce, gapRecovery: m}
+	a.wireCandleSinks()
+
+	const (
+		exchange = "binance"
+		market   = "future"
+		symbol   = "CLOSEWIRING/USDT"
+		tf       = "5m"
+	)
+	step := int64(5 * 60 * 1000)
+	closedTS := candle.BucketTimestamp(time.Now().Add(-time.Hour).UnixMilli(), tf)
+	m.EnqueueTargetedBucket(exchange, market, symbol, tf, closedTS)
+	if got := m.Stats().Enqueued; got != 1 {
+		t.Fatalf("open-bucket enqueue = %d, want 1", got)
+	}
+
+	ce.UpdateCandle(exchange, market, symbol, tf, candle.Candle{
+		Timestamp: closedTS, Open: 1, High: 2, Low: 0.5, Close: 1.5,
+		Volume: 10, TakerBuyVolume: 6, TakerSellVolume: 4,
+		Source: string(candle.CandleMergeSourceWSKline), Final: true, FinalKnown: true,
+		HasGap: true, GapKind: candle.GapProvisional,
+	})
+	ce.UpdateCandle(exchange, market, symbol, tf, candle.Candle{
+		Timestamp: closedTS + step, Open: 1.5, High: 2, Low: 1, Close: 1.8,
+		Volume: 10, TakerBuyVolume: 6, TakerSellVolume: 4,
+		Source: string(candle.CandleMergeSourceWSKline), Final: true, FinalKnown: true,
+	})
+
+	if got := m.Stats().Enqueued; got != 2 {
+		t.Fatalf("post-close repair not wired or suppressed: enqueued=%d after the close, want 2", got)
+	}
 }
 
 func TestSeedRevisionFanoutDoesNotEnqueueColdTwice(t *testing.T) {

@@ -52,6 +52,19 @@ type RecoveryJob struct {
 	// Explicit for the same reason as TargetedBucket: an ordinary reconnect also carries a
 	// window, and inferring "bounded" from it changed the ForceBackfill path silently.
 	BoundedWindow bool
+
+	// Confirmation marks the SECOND, independent REST read of a bucket whose first repair left it
+	// marked incomplete. Its request must start after the first response arrived, so it always
+	// carries a settle delay. It is bounded to one per marked bucket per episode and is NEVER
+	// retried: a retry would be a third independent request, which both breaks the bound and
+	// turns a genuine mismatch into an endless series of reads.
+	Confirmation bool
+
+	// Priority marks PROOF/OPERATOR work — targeted repairs, confirmations and reproofs — for the
+	// recovery token bucket's reserved burst. Bulk batch windows are not priority: during a
+	// saturated boot sweep they may be deferred while the reserved fraction still admits the
+	// repair that clears an operator's stuck bucket.
+	Priority bool
 }
 
 // BackfillRetryJob represents a deferred retry entry.
@@ -79,6 +92,10 @@ type BackfillRetryJob struct {
 	TargetedTimeframe string
 	TargetedBucket    int64
 	BoundedWindow     bool
+
+	// Priority carries the reserved-burst flag across the retry round-trip, so a targeted repair
+	// that failed for real keeps its budget protection; a bulk retry stays non-priority.
+	Priority bool
 }
 
 // recoveryWindow preserves an admitted lower bound without making it targeted.

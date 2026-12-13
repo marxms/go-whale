@@ -512,7 +512,7 @@ func TestFold_ARebuiltParentIsExactAndIdempotent(t *testing.T) {
 			Timestamp: base + int64(i)*300_000,
 			Open:      spec.o, High: spec.h, Low: spec.l, Close: spec.c,
 			Volume: spec.v, TakerBuyVolume: spec.tb, TakerSellVolume: spec.ts,
-			Source: string(redisstore.CandleMergeSourceWSKline), KlineEventAt: int64(i + 1),
+			Source: string(redisstore.CandleMergeSourceWSKline), KlineEventAt: int64(i + 1), Final: true,
 		})
 	}
 
@@ -561,7 +561,7 @@ func TestFold_APartialParentIsLeftAlone(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		ce.UpdateCandle("binance", "future", "ETH/USDT", "5m", candle.Candle{
 			Timestamp: base + int64(i)*300_000, Open: 100, High: 100, Low: 100, Close: 100,
-			Volume: 10, Source: string(redisstore.CandleMergeSourceWSKline), KlineEventAt: int64(i + 1),
+			Volume: 10, Source: string(redisstore.CandleMergeSourceWSKline), KlineEventAt: int64(i + 1), Final: true,
 		})
 	}
 	ce.FoldUp("binance", "future", "ETH/USDT", "5m", base)
@@ -586,7 +586,7 @@ func TestFold_TheChainReaches1w(t *testing.T) {
 		ce.UpdateCandle("binance", "future", "ETH/USDT", "5m", candle.Candle{
 			Timestamp: weekStart + int64(i)*300_000, Open: 100, High: 100, Low: 100, Close: 100,
 			Volume: 1, TakerBuyVolume: 0.6, TakerSellVolume: 0.4,
-			Source: string(redisstore.CandleMergeSourceWSKline), KlineEventAt: int64(i + 1),
+			Source: string(redisstore.CandleMergeSourceWSKline), KlineEventAt: int64(i + 1), Final: true,
 		})
 		ce.FoldUp("binance", "future", "ETH/USDT", "5m", weekStart+int64(i)*300_000)
 	}
@@ -631,7 +631,7 @@ func TestFold_TheOPENParentFoldsWhatHasStarted(t *testing.T) {
 		ce.UpdateCandle("binance", "future", "ETH/USDT", "5m", candle.Candle{
 			Timestamp: base + int64(i)*300_000, Open: 100, High: 100, Low: 100, Close: 100,
 			Volume: 10, TakerBuyVolume: 6, TakerSellVolume: 4,
-			Source: string(redisstore.CandleMergeSourceWSKline), KlineEventAt: int64(i + 1),
+			Source: string(redisstore.CandleMergeSourceWSKline), KlineEventAt: int64(i + 1), Final: true,
 		})
 		started++
 	}
@@ -661,7 +661,7 @@ func TestFold_AStartedButMissingChildStillBlocks(t *testing.T) {
 	for _, i := range []int{0, 2} {
 		ce.UpdateCandle("binance", "future", "ETH/USDT", "5m", candle.Candle{
 			Timestamp: base + int64(i)*300_000, Open: 100, High: 100, Low: 100, Close: 100,
-			Volume: 10, Source: string(redisstore.CandleMergeSourceWSKline), KlineEventAt: int64(i + 1),
+			Volume: 10, Source: string(redisstore.CandleMergeSourceWSKline), KlineEventAt: int64(i + 1), Final: true,
 		})
 	}
 	ce.FoldUp("binance", "future", "ETH/USDT", "5m", base)
@@ -695,7 +695,7 @@ func TestFold_PricesComeFromChildrenThatTraded(t *testing.T) {
 		ce.UpdateCandle("binance", "future", "ETH/USDT", "5m", candle.Candle{
 			Timestamp: base + int64(i)*300_000,
 			Open:      spec.o, High: spec.h, Low: spec.l, Close: spec.c, Volume: spec.v,
-			Source: string(redisstore.CandleMergeSourceWSKline), KlineEventAt: int64(i + 1),
+			Source: string(redisstore.CandleMergeSourceWSKline), KlineEventAt: int64(i + 1), Final: true,
 		})
 	}
 	ce.FoldUp("binance", "future", "ETH/USDT", "5m", base)
@@ -729,7 +729,7 @@ func TestFold_AnEntirelyUntradedParentKeepsTheCarriedPrice(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		ce.UpdateCandle("binance", "future", "ETH/USDT", "5m", candle.Candle{
 			Timestamp: base + int64(i)*300_000, Open: 50, High: 50, Low: 50, Close: 50, Volume: 0,
-			Source: string(redisstore.CandleMergeSourceWSKline), KlineEventAt: int64(i + 1),
+			Source: string(redisstore.CandleMergeSourceWSKline), KlineEventAt: int64(i + 1), Final: true,
 		})
 	}
 	ce.FoldUp("binance", "future", "ETH/USDT", "5m", base)

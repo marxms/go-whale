@@ -69,7 +69,7 @@ func TestMarkOpenBucketGappedTouchesOnlyTheNewest(t *testing.T) {
 	for i := range 3 {
 		ce.UpdateCandle(ex, mt, sym, tf, candle.Candle{
 			Timestamp: base + int64(i)*fiveMin, Open: 10, High: 12, Low: 9, Close: 11,
-			Volume: 100, Source: string(redisstore.CandleMergeSourceWSKline),
+			Volume: 100, Source: string(redisstore.CandleMergeSourceWSKline), Final: true,
 		})
 	}
 	ce.MarkOpenBucketGapped(ex, mt, tf, []string{sym})

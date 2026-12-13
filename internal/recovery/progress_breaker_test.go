@@ -163,26 +163,26 @@ func TestRestBudgetBoundsCallRate(t *testing.T) {
 	b := newRESTBudget(10, 5)
 	b.now = func() time.Time { return clock }
 
-	// Burst of 5 is allowed immediately.
+	// Burst of 5 is allowed immediately (priority may use the whole burst).
 	for i := 0; i < 5; i++ {
-		if !b.allow() {
+		if !b.allow(true) {
 			t.Fatalf("burst call %d should be allowed", i)
 		}
 	}
 	// 6th call exceeds the burst with no refill yet — denied.
-	if b.allow() {
+	if b.allow(true) {
 		t.Fatal("call beyond burst must be denied before refill")
 	}
 
 	// After 0.2s at 10/sec, 2 tokens refill.
 	clock = clock.Add(200 * time.Millisecond)
-	if !b.allow() {
+	if !b.allow(true) {
 		t.Fatal("call after partial refill should be allowed (token 1)")
 	}
-	if !b.allow() {
+	if !b.allow(true) {
 		t.Fatal("call after partial refill should be allowed (token 2)")
 	}
-	if b.allow() {
+	if b.allow(true) {
 		t.Fatal("third call after 0.2s refill must be denied")
 	}
 
@@ -190,7 +190,7 @@ func TestRestBudgetBoundsCallRate(t *testing.T) {
 	clock = clock.Add(10 * time.Second)
 	allowed := 0
 	for i := 0; i < 100; i++ {
-		if b.allow() {
+		if b.allow(true) {
 			allowed++
 		}
 	}
@@ -199,12 +199,71 @@ func TestRestBudgetBoundsCallRate(t *testing.T) {
 	}
 }
 
+// TestRestBudgetReservesBurstForPriority pins the reservation: the bulk lane spends only tokens
+// ABOVE 25% of the burst, while priority (targeted repairs, confirmations, operator reproofs) may
+// use the reserve. A saturated boot sweep must not starve a proof read.
+func TestRestBudgetReservesBurstForPriority(t *testing.T) {
+	clock := time.Unix(1_700_000_000, 0)
+	b := newRESTBudget(1, 8) // burst 8, reserve 2
+	b.now = func() time.Time { return clock }
+
+	// Bulk consumes 6 of the 8 tokens and stops exactly at the reserve.
+	for i := 0; i < 6; i++ {
+		if !b.allow(false) {
+			t.Fatalf("bulk call %d should be allowed above the reserve", i)
+		}
+	}
+	if b.allow(false) {
+		t.Fatal("bulk consumed the priority reserve")
+	}
+
+	// Priority still uses the reserved tokens, then is denied when the bucket is empty.
+	for i := 0; i < 2; i++ {
+		if !b.allow(true) {
+			t.Fatalf("priority call %d should use the reserve", i)
+		}
+	}
+	if b.allow(true) {
+		t.Fatal("priority admitted beyond an empty bucket")
+	}
+}
+
+// TestRestBudgetRefillKeepsTheSustainedBulkRate proves the reserve does not change the sustained
+// rate: once above the reserve, the bulk lane admits exactly ratePerSec calls per second, and the
+// reserve is still available to priority afterwards.
+func TestRestBudgetRefillKeepsTheSustainedBulkRate(t *testing.T) {
+	clock := time.Unix(1_700_000_000, 0)
+	b := newRESTBudget(2, 8) // reserve 2, sustained 2 calls/sec
+	b.now = func() time.Time { return clock }
+	for b.allow(false) {
+	}
+
+	for second := 0; second < 3; second++ {
+		clock = clock.Add(time.Second)
+		allowed := 0
+		for b.allow(false) {
+			allowed++
+		}
+		if allowed != 2 {
+			t.Fatalf("bulk admissions in second %d = %d, want the unchanged 2/s sustained rate", second, allowed)
+		}
+	}
+
+	// The bulk drain stops at the reserve; priority may still take those two tokens.
+	if !b.allow(true) || !b.allow(true) {
+		t.Fatal("priority could not use the reserve after the bulk refill")
+	}
+	if b.allow(true) {
+		t.Fatal("priority admitted with an empty bucket")
+	}
+}
+
 // TestRestBudgetDisabled verifies a non-positive rate disables throttling
 // entirely (always allow), so the budget is opt-in.
 func TestRestBudgetDisabled(t *testing.T) {
 	b := newRESTBudget(0, 0)
 	for i := 0; i < 1000; i++ {
-		if !b.allow() {
+		if !b.allow(false) {
 			t.Fatalf("disabled budget must always allow (i=%d)", i)
 		}
 	}

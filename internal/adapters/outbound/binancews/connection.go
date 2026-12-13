@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -151,6 +152,14 @@ type Connection struct {
 	pongMu    sync.Mutex
 	pongTimer *time.Timer
 	pongGen   uint64
+	// pingSentAt is when the outstanding ping was ARMED. The pong handler turns it into the round
+	// trip the health report reads. Guarded by pongMu.
+	pingSentAt time.Time
+
+	// handlerLatency is the data-handler p99 bucket evidence; the control frames never touch it.
+	handlerLatency handlerHistogram
+	// pongRTT keeps the newest pong round trips, one per heartbeat.
+	pongRTT pongRTTRing
 
 	// edgeBreaker, when set, removes a flapping peer IP from the dial rotation and records
 	// short-lived closes. onEdgeBan reports each newly armed breaker to the owner's metric.
@@ -322,6 +331,7 @@ func (c *Connection) stopPongTimer() {
 		c.pongTimer = nil
 	}
 	c.awaitingPong.Store(false)
+	c.pingSentAt = time.Time{}
 	c.pongMu.Unlock()
 }
 
@@ -336,6 +346,7 @@ func (c *Connection) armPongTimer(wait time.Duration) {
 	c.pongGen++
 	gen := c.pongGen
 	c.awaitingPong.Store(true)
+	c.pingSentAt = time.Now()
 	c.pongTimer = time.AfterFunc(wait, func() {
 		c.pongMu.Lock()
 		stale := c.pongGen != gen || !c.awaitingPong.Load()
@@ -370,6 +381,11 @@ func newSocketDialer() *net.Dialer {
 			Idle:     15 * time.Second,
 			Interval: 5 * time.Second,
 			Count:    3,
+		},
+		// TCP_USER_TIMEOUT bounds the kernel's retransmit window on Linux. The hook runs after
+		// connect and before any write; a non-Linux build keeps the same dialer with a no-op.
+		Control: func(_, _ string, raw syscall.RawConn) error {
+			return applyTCPUserTimeout(raw)
 		},
 	}
 }
@@ -521,8 +537,10 @@ func (c *Connection) Connect(ctx context.Context, handlers map[string]Handler) e
 		return nil
 	})
 	conn.SetPongHandler(func(string) error {
-		// Our ping was answered: cancel its OWN deadline and restore the idle bound.
-		c.stopPongTimer()
+		// Our ping was answered: record the round trip, cancel its OWN deadline and restore the
+		// idle bound. Measurement and disarm share one lock so the timer cannot decide the ping
+		// between them.
+		c.handlePong()
 		c.extendReadDeadline(conn)
 		return nil
 	})
@@ -794,13 +812,46 @@ func (c *Connection) dispatchTo(stream string, data []byte) {
 	if handler == nil {
 		return
 	}
+	// The measurement wraps ONLY the registered data handler. Gorilla handles ping/pong frames
+	// inside ReadMessage, before this point, so control frames never enter the histogram.
+	start := time.Now()
 	defer func() {
+		c.handlerLatency.record(time.Since(start))
 		if recovered := recover(); recovered != nil {
 			c.report(fmt.Errorf("binancews: handler panic on %s: %v", stream, recovered))
 		}
 	}()
 	handler(data)
 }
+
+// handlePong turns the outstanding ping's arming instant into one round-trip sample and disarms
+// its deadline in the same critical section. A pong with no ping outstanding (a stray or
+// unsolicited control frame) is not an RTT measurement.
+func (c *Connection) handlePong() {
+	c.pongMu.Lock()
+	var rtt time.Duration
+	if c.awaitingPong.Load() && !c.pingSentAt.IsZero() {
+		rtt = time.Since(c.pingSentAt)
+	}
+	if c.pongTimer != nil {
+		c.pongTimer.Stop()
+		c.pongTimer = nil
+	}
+	c.awaitingPong.Store(false)
+	c.pingSentAt = time.Time{}
+	c.pongMu.Unlock()
+	if rtt > 0 {
+		c.pongRTT.record(rtt)
+	}
+}
+
+// HandlerP99BucketMs reports the upper bound (ms) of the p99 data-handler duration bucket; zero
+// before the first frame is handled.
+func (c *Connection) HandlerP99BucketMs() int64 { return c.handlerLatency.p99BucketMs() }
+
+// PongRTTP99Ms reports the p99 pong round trip (ms) over the bounded ring; zero before the first
+// answered ping.
+func (c *Connection) PongRTTP99Ms() int64 { return c.pongRTT.p99Ms() }
 
 func (c *Connection) renewalLoop(interval time.Duration) {
 	defer c.wg.Done()

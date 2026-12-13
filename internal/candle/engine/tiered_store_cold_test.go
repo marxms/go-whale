@@ -70,12 +70,10 @@ func TestTieredStore_appendClosedToCold(t *testing.T) {
 		}
 	})
 
-	// appendClosedToCold writes EVERY in-retention batch candle UNCONDITIONALLY — there is no
-	// per-batch cold-existence probe. The write is idempotent (QuestDB DEDUP) and the derived
-	// cumulative fields are anchored so a re-seed matches the authoritative value. The probe the
-	// skip would require doubles cold-start seed time. This asserts that the cold tier already
-	// holding those buckets does NOT suppress any write.
-	t.Run("writes ALL batch candles even when cold already holds them (no skip)", func(t *testing.T) {
+	// BELOW the diff threshold there is no probe at all (the read would cost more than the
+	// redundant writes), so the cold tier already holding these buckets does NOT suppress them.
+	// Above it, the stored values decide — see the threshold subtest below.
+	t.Run("writes ALL batch candles below the diff threshold (no probe)", func(t *testing.T) {
 		fake := &fakeColdAppender{}
 		// Cold tier already holds ts=1000 and ts=2000 with an authoritative cumulative.
 		// The removed guard would have skipped these; the simplified path must NOT.
@@ -97,9 +95,56 @@ func TestTieredStore_appendClosedToCold(t *testing.T) {
 		}
 	})
 
-	// appendClosedToCold must not depend on the cold store. There is no read at all, so a
-	// misbehaving cold store cannot affect the write.
-	t.Run("does not probe the cold store (writes regardless of cold-read failure)", func(t *testing.T) {
+	// ABOVE THE DIFF THRESHOLD the stored record is compared, not merely its timestamp: the
+	// restart re-seed of unchanged history must not rewrite the WAL, while a correction and a
+	// hole (a cold row that is absent) are still written. The stored rows look like a REAL cold
+	// read: the tier has no Source/completeness columns, so a read reconstructs both at zero
+	// while the incoming seed carries rest_total.
+	t.Run("above the diff threshold skips equal buckets and keeps corrections and holes", func(t *testing.T) {
+		const bucketMs = int64(3600000)
+		base := int64(1_000_000)
+		mk := func(ts int64) candle.Candle {
+			return candle.Candle{
+				Timestamp: ts, Open: 1, High: 2, Low: 0.5, Close: 1.5, Volume: 10,
+				TakerBuyVolume: 6, TakerSellVolume: 4, Source: "rest_total",
+			}
+		}
+		stored := make([]candle.Candle, 0, 130)
+		batch := make([]candle.Candle, 0, 132)
+		for i := 0; i < 130; i++ {
+			c := mk(base + int64(i)*bucketMs)
+			read := c
+			read.Source = "" // as read back from the cold tier
+			stored = append(stored, read)
+			batch = append(batch, c)
+		}
+		batch[0].Close = 1.6 // correction of a stored bucket
+		hole := mk(base + 130*bucketMs)
+		batch = append(batch, hole) // absent from cold: must be written
+
+		fake := &fakeColdAppender{}
+		ts := &TieredStore{coldAppender: fake, cold: &mockColdStore{candles: stored}}
+		if err := ts.appendClosedToCold(ctx, "binance", "future", "BTC/USDT", "1h", batch); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(fake.got) != 2 {
+			t.Fatalf("want only the correction and the hole written, got %d candles", len(fake.got))
+		}
+		got := make(map[int64]candle.Candle, len(fake.got))
+		for _, c := range fake.got {
+			got[c.Timestamp] = c
+		}
+		if corrected, ok := got[base]; !ok || corrected.Close != 1.6 {
+			t.Fatalf("the corrected bucket was not written: %+v", got)
+		}
+		if _, ok := got[hole.Timestamp]; !ok {
+			t.Fatalf("the cold hole was not written: %+v", got)
+		}
+	})
+
+	// A batch below the threshold never reads the cold store, so a misbehaving one cannot affect
+	// the write. (Above it, a failed read returns the batch unchanged — never drops a bar.)
+	t.Run("below the threshold does not probe the cold store (write succeeds despite read failure)", func(t *testing.T) {
 		fake := &fakeColdAppender{}
 		cold := &mockColdStore{queryErr: errors.New("cold read must never be reached")}
 		ts := &TieredStore{coldAppender: fake, cold: cold}

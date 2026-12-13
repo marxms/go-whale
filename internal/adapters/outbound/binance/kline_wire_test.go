@@ -2,6 +2,7 @@ package binancesdk
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 )
 
@@ -67,5 +68,43 @@ func TestKlineToVenueCandleFromCapturedFrame(t *testing.T) {
 	}
 	if candle.KlineEventAt != 1793914022475 {
 		t.Fatalf("kline event at = %d, want 1793914022475", candle.KlineEventAt)
+	}
+}
+
+// Finality is the venue's own statement that the bucket is complete. If it is dropped at the wire
+// boundary, the engine cannot distinguish a bucket whose last frame preceded a closed socket from
+// one the venue finished, and it publishes the short total as exact.
+func TestKlineToVenueCandleCarriesFinality(t *testing.T) {
+	const frame = `{"e":"kline","E":1793914022475,"k":{"t":1793913900000,"T":1793914199999,` +
+		`"o":"75900.10","c":"75903.60","h":"76051.80","l":"75895.40","v":"1366.9472","V":"8.3949"%s}}`
+
+	cases := []struct {
+		name         string
+		closingField string
+		want         bool
+	}{
+		{name: "final frame", closingField: `,"x":true`, want: true},
+		{name: "open frame", closingField: `,"x":false`, want: false},
+		{name: "frame without x", closingField: ``, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var event klineEvent
+			if err := json.Unmarshal([]byte(fmt.Sprintf(frame, tc.closingField)), &event); err != nil {
+				t.Fatalf("unmarshal kline frame: %v", err)
+			}
+			got, ok := toVenueCandle(event)
+			if !ok {
+				t.Fatal("toVenueCandle rejected a frame the venue actually sends")
+			}
+			if got.Final != tc.want {
+				t.Fatalf("Final = %v, want %v — the engine cannot tell a finished bucket from an "+
+					"interrupted one without this", got.Final, tc.want)
+			}
+			if !got.FinalKnown {
+				t.Fatal("FinalKnown = false for a live venue frame — the close transition would " +
+					"treat it as a stored bucket and never mark a missing final frame")
+			}
+		})
 	}
 }

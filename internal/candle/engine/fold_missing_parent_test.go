@@ -106,6 +106,7 @@ func TestFoldEqualLiveChildrenRefreshProvenanceWithoutRevision(t *testing.T) {
 		child.Timestamp += int64(i) * 15 * 60 * 1000
 		child.Volume, child.TakerBuyVolume, child.TakerSellVolume = 10, 6, 4
 		child.Source = string(redisstore.CandleMergeSourceWSKline)
+		child.Final = true
 		ce.UpdateCandle(ex, market, symbol, "15m", child)
 	}
 	revised := 0
@@ -439,5 +440,228 @@ func TestSeedRepairAdmissionDoesNotClearConcurrentChange(t *testing.T) {
 	}
 	if pending, _ := ce.SeedRepairStatus(); pending != 1 {
 		t.Fatalf("changed repair no longer pending: %d", pending)
+	}
+}
+
+// TestSeedRequestsRepairForTheNewestMarkedBucket pins the seed-side trigger for a mark the boot-gap
+// window cannot reach.
+//
+// EnqueueBootGap covers [last persisted 5m, now] capped at 15 minutes, so a provisional mark on
+// the 2h/4h/1d/1w series written by an older boot is outside every sweep. Nothing called
+// ApplyRepair for it, so the first settled read and its confirmation never ran and the mark stayed
+// orphaned. The seed fold sees the whole stored series, so it asks for the repair of the NEWEST
+// MARKED bucket — not merely the head. The blockers observed in production sat one level BELOW a
+// clean head (MANTRA: head 12:00 clean; 1h 11:00, 2h 10:00, 4h 08:00 closed and provisional), and
+// a head-only sweep would miss them on the next boot. One request per (symbol, timeframe), and
+// only for a marked bucket: an unmarked series asks for nothing.
+func TestSeedRequestsRepairForTheNewestMarkedBucket(t *testing.T) {
+	t.Parallel()
+
+	const (
+		exchange = "binance"
+		market   = "future"
+		symbol   = "SEEDGAP/USDT"
+		tf       = "5m"
+	)
+	step := int64(5 * 60 * 1000)
+	base := candle.BucketTimestamp(time.Now().Add(-3*time.Hour).UnixMilli(), "15m")
+
+	for _, tc := range []struct {
+		name        string
+		markedIndex int
+		want        int64
+	}{
+		{name: "newest marked", markedIndex: 2, want: base + 2*step},
+		{name: "clean newest with the previous bucket marked", markedIndex: 1, want: base + step},
+		{name: "none marked", markedIndex: -1},
+		{name: "only an older bucket marked", markedIndex: 0, want: base},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ce := NewCandleEngine(nil)
+			var got []int64
+			ce.OnSeedGap(func(key CompositeKey, ts int64) {
+				if key != (CompositeKey{exchange, market, symbol, tf}) {
+					t.Errorf("repair requested for %+v", key)
+				}
+				got = append(got, ts)
+			})
+
+			batch := make([]candle.Candle, 3)
+			for i := range batch {
+				batch[i] = candle.Candle{
+					Timestamp: base + int64(i)*step, Open: 1, High: 2, Low: 0.5, Close: 1.5,
+					Volume: 10, TakerBuyVolume: 6, TakerSellVolume: 4,
+					Source: string(candle.CandleMergeSourceWSKline),
+					HasGap: i == tc.markedIndex,
+				}
+			}
+			ce.SeedCandles(exchange, market, symbol, tf, batch)
+
+			if tc.want == 0 {
+				if len(got) != 0 {
+					t.Fatalf("seed requested repairs %v, want none — an unmarked series asks for nothing", got)
+				}
+				return
+			}
+			if len(got) != 1 || got[0] != tc.want {
+				t.Fatalf("seed requested repairs %v, want exactly [%d] — the NEWEST MARKED bucket is "+
+					"the one to request, wherever the clean head sits above it", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestLoadStoredCandlesRequestsRepairForTheNewestMarkedBucket is the warm-boot half: stored
+// candles are admitted through LoadStoredCandles, and a marked head must request the same repair.
+func TestLoadStoredCandlesRequestsRepairForTheNewestMarkedBucket(t *testing.T) {
+	t.Parallel()
+
+	const (
+		exchange = "binance"
+		market   = "future"
+		symbol   = "SEEDGAP-LOAD/USDT"
+		tf       = "1h"
+	)
+	step := int64(60 * 60 * 1000)
+	base := candle.BucketTimestamp(time.Now().Add(-4*time.Hour).UnixMilli(), "4h")
+
+	marked := []candle.Candle{
+		{Timestamp: base, Open: 1, High: 2, Low: 0.5, Close: 1.5, Volume: 10, TakerBuyVolume: 6, TakerSellVolume: 4, Source: string(candle.CandleMergeSourceWSKline)},
+		{Timestamp: base + step, Open: 1, High: 2, Low: 0.5, Close: 1.5, Volume: 10, TakerBuyVolume: 6, TakerSellVolume: 4, Source: string(candle.CandleMergeSourceWSKline), HasGap: true, GapKind: candle.GapProvisional},
+	}
+	ce := NewCandleEngine(nil)
+	var got []int64
+	ce.OnSeedGap(func(_ CompositeKey, ts int64) { got = append(got, ts) })
+	ce.LoadStoredCandles(exchange, market, symbol, tf, marked)
+	if len(got) != 1 || got[0] != base+step {
+		t.Fatalf("LoadStoredCandles requested repairs %v, want exactly [%d]", got, base+step)
+	}
+
+	// A clean head does not hide the nearest marked bucket behind it.
+	below := NewCandleEngine(nil)
+	var belowGot []int64
+	below.OnSeedGap(func(_ CompositeKey, ts int64) { belowGot = append(belowGot, ts) })
+	below.LoadStoredCandles(exchange, market, symbol, tf, []candle.Candle{
+		marked[0],
+		marked[1],
+		{Timestamp: base + 2*step, Open: 1, High: 2, Low: 0.5, Close: 1.5, Volume: 10, TakerBuyVolume: 6, TakerSellVolume: 4, Source: string(candle.CandleMergeSourceWSKline)},
+	})
+	if len(belowGot) != 1 || belowGot[0] != base+step {
+		t.Fatalf("LoadStoredCandles requested repairs %v, want exactly [%d] — the newest MARKED "+
+			"bucket below a clean head is the remaining blocker", belowGot, base+step)
+	}
+
+	clean := NewCandleEngine(nil)
+	var cleanGot []int64
+	clean.OnSeedGap(func(_ CompositeKey, ts int64) { cleanGot = append(cleanGot, ts) })
+	clean.LoadStoredCandles(exchange, market, symbol, tf, []candle.Candle{marked[0]})
+	if len(cleanGot) != 0 {
+		t.Fatalf("LoadStoredCandles requested repairs %v for an unmarked series, want none", cleanGot)
+	}
+}
+
+// TestClosedBucketMarkedRequestsPostCloseRepairOnDerivedParentPush covers the derived close path:
+// rebuilding a NEWER parent pushes it and closes the previous parent, which may carry a mark. That
+// close must request the post-close repair too, or a provisional 4h/1d/1w parent never gets the
+// settled read that proves it.
+func TestClosedBucketMarkedRequestsPostCloseRepairOnDerivedParentPush(t *testing.T) {
+	t.Parallel()
+
+	const (
+		exchange = "binance"
+		market   = "future"
+		symbol   = "CLOSEFOLD/USDT"
+		childTF  = "15m"
+		parentTF = "30m"
+	)
+	step := int64(15 * 60 * 1000)
+	base := candle.BucketTimestamp(time.Now().Add(-3*time.Hour).UnixMilli(), parentTF)
+
+	for _, tc := range []struct {
+		name   string
+		marked bool
+	}{
+		{name: "marked parent requests", marked: true},
+		{name: "clean parent stays silent", marked: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ce := NewCandleEngine(map[string]int{"default": 64})
+			// The parent buffer's newest bucket is about to be closed by a NEWER parent.
+			ce.UpdateCandle(exchange, market, symbol, parentTF, candle.Candle{
+				Timestamp: base, Open: 1, High: 2, Low: 0.5, Close: 1.5, Volume: 10,
+				Source: string(candle.CandleMergeSourceWSKline),
+				HasGap: tc.marked, GapKind: candle.GapProvisional,
+			})
+			// The two 15m children of the NEXT 30m parent are stored. LoadStoredCandles emits no
+			// close events, so any request below can only come from the derived parent push.
+			ce.LoadStoredCandles(exchange, market, symbol, childTF, []candle.Candle{
+				{Timestamp: base + 2*step, Open: 1, High: 2, Low: 0.5, Close: 1.5, Volume: 10, TakerBuyVolume: 6, TakerSellVolume: 4, Source: string(candle.CandleMergeSourceWSKline)},
+				{Timestamp: base + 3*step, Open: 1, High: 2, Low: 0.5, Close: 1.5, Volume: 10, TakerBuyVolume: 6, TakerSellVolume: 4, Source: string(candle.CandleMergeSourceWSKline)},
+			})
+
+			var requested []int64
+			ce.OnClosedBucketMarked(func(key CompositeKey, ts int64) {
+				if key != (CompositeKey{exchange, market, symbol, parentTF}) {
+					t.Errorf("post-close repair requested for %+v", key)
+				}
+				requested = append(requested, ts)
+			})
+			ce.FoldUp(exchange, market, symbol, childTF, base+2*step)
+
+			if tc.marked {
+				if len(requested) != 1 || requested[0] != base {
+					t.Fatalf("derived-parent post-close requests = %v, want exactly [%d]", requested, base)
+				}
+				return
+			}
+			if len(requested) != 0 {
+				t.Fatalf("clean derived parent requested a post-close repair: %v", requested)
+			}
+		})
+	}
+}
+
+// TestSeedOverCountGapStillFiresAndDoesNotDuplicateTheNewest keeps the existing over-count trigger
+// intact and proves one seed cannot request the same head twice when both rules apply to it.
+func TestSeedOverCountGapStillFiresAndDoesNotDuplicateTheNewest(t *testing.T) {
+	t.Parallel()
+
+	const (
+		exchange = "binance"
+		market   = "future"
+		symbol   = "SEEDGAP-OVERCOUNT/USDT"
+		tf       = "5m"
+	)
+	base := candle.BucketTimestamp(time.Now().Add(-3*time.Hour).UnixMilli(), "15m")
+	now := time.Now().UnixMilli()
+
+	ce := NewCandleEngine(nil)
+	stored := candle.Candle{
+		Timestamp: base, Open: 1, High: 2, Low: 0.5, Close: 1.5,
+		Volume: 20, TakerBuyVolume: 12, TakerSellVolume: 8,
+		Source: string(redisstore.CandleMergeSourceRESTTotal), FetchedAt: now - 5*60*1000, RequestedAt: now - 6*60*1000,
+	}
+	ce.LoadStoredCandles(exchange, market, symbol, tf, []candle.Candle{stored})
+
+	var got []int64
+	ce.OnSeedGap(func(_ CompositeKey, ts int64) { got = append(got, ts) })
+
+	// The settled record is SHORTER than the live measurement: the existing over-count rule marks
+	// the bucket and requests its repair. It is also the head, so the newest rule matches too.
+	lower := stored
+	lower.Volume, lower.TakerBuyVolume, lower.TakerSellVolume = 10, 6, 4
+	lower.RequestedAt, lower.FetchedAt = now-2_000, now-1_000
+	ce.SeedCandles(exchange, market, symbol, tf, []candle.Candle{lower})
+
+	if child := ce.GetCandleByTimestamp(exchange, market, symbol, tf, base); child == nil || !child.HasGap {
+		t.Fatalf("over-count settlement did not mark the bucket: %+v", child)
+	}
+	if len(got) != 1 || got[0] != base {
+		t.Fatalf("seed requested repairs %v, want exactly [%d] — the over-count and newest rules "+
+			"must not request the same bucket twice from one seed", got, base)
 	}
 }

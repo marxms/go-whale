@@ -128,6 +128,32 @@ func TestContinuousTrafficDoesNotHideAnUnansweredPing(t *testing.T) {
 	}
 }
 
+// TestPongRoundTripIsRecorded proves the evidence the pong deadline lacked: the ROUND TRIP from
+// our ping to its pong. A responsive peer answers the heartbeat, and the measurement survives into
+// the bounded ring the health report reads.
+func TestPongRoundTripIsRecorded(t *testing.T) {
+	server := newWSServer(t, func(conn *websocket.Conn, _ *http.Request) {
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+	c := NewConnection(0, wsURL(server), WithHeartbeat(20*time.Millisecond, 100*time.Millisecond))
+	if err := c.Connect(context.Background(), nil); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for c.PongRTTP99Ms() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := c.PongRTTP99Ms(); got <= 0 {
+		t.Fatal("no pong round-trip sample was recorded for a responsive peer")
+	}
+}
+
 // The documented defaults are part of the contract: a silent futures socket is detected in
 // at most 75 s, and a missing pong in 10 s.
 func TestHeartbeatDefaults(t *testing.T) {

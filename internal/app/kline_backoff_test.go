@@ -5,22 +5,23 @@ import (
 	"errors"
 	"testing"
 	"time"
-
-	"github.com/marxms/go-whale/internal/candle"
 )
 
 // TestKlineBackoffIsBoundedAndNotFixed30s is the named SPC-11 proof: the redial interval grows
-// from 1s and stops at 30s with full jitter, and a dial that always fails stops after the
-// declared number of attempts, publishing the terminal state instead of looping forever.
+// from 1s and stops at 30s with full jitter. There is no attempt ceiling any more: attempts keep
+// producing a bounded delay for the life of the process instead of a terminal state.
 func TestKlineBackoffIsBoundedAndNotFixed30s(t *testing.T) {
 	app := &App{}
 	policy := app.klineBackoffPolicy()
 	if policy.Base != time.Second || policy.Max != klineReconnectCap {
 		t.Fatalf("policy = %+v, want base 1s and cap %v", policy, klineReconnectCap)
 	}
+	if policy.StableAfter != 30*time.Second {
+		t.Fatalf("policy stable window = %v, want 30s of sustained delivery before an episode clears", policy.StableAfter)
+	}
 
 	previous := time.Duration(0)
-	for attempt := 0; attempt < klineMaxReconnectAttempts; attempt++ {
+	for attempt := range 12 {
 		delay := policy.Delay(attempt, 1)
 		if delay < previous {
 			t.Fatalf("attempt %d delay %v shrank from %v", attempt, delay, previous)
@@ -36,94 +37,40 @@ func TestKlineBackoffIsBoundedAndNotFixed30s(t *testing.T) {
 	if policy.Delay(0, 1) >= klineReconnectCap {
 		t.Fatalf("first delay = %v: a fixed cap is the 30s loop the bound removes", policy.Delay(0, 1))
 	}
-
-	// A dial that always fails stops after the bounded attempts.
-	starts := 0
-	app = &App{
-		streamCtx:    context.Background(),
-		klineFeed:    &controlledKlineFeed{have: true, silent: 600},
-		klineSymbols: []string{"BTC/USDT"},
-		newKlineFeed: func(context.Context, string, string, string, func(string, candle.Candle)) klineFeed {
-			starts++
-			return &controlledKlineFeed{
-				have:   true,
-				silent: 600,
-				start:  func([]string) error { return errors.New("dial refused") },
-			}
-		},
-	}
-	for tick := 0; tick < klineMaxReconnectAttempts+5; tick++ {
-		app.restartKlineFeedIfSilent(context.Background(), "binance", "future")
-		// The scheduler tick is the observation cadence; the test does not wait the backoff.
-		app.klineNextAttempt = time.Time{}
-	}
-	if starts != klineMaxReconnectAttempts {
-		t.Fatalf("redials = %d, want the declared bound %d", starts, klineMaxReconnectAttempts)
-	}
-	if exhausted, configured := app.klineReconnectExhaustedProbe(); !configured || !exhausted {
-		t.Fatalf("probe = %v/%v, want the terminal state published", exhausted, configured)
-	}
 }
 
-// The delay is only real if it is HONORED: the test above zeroes klineNextAttempt every tick,
-// so removing the deadline check would keep it green while the feed dialed at the fixed 30 s
-// cadence this bound removed.
-func TestKlineBackoffIsHonoredBeforeTheNextDial(t *testing.T) {
-	starts := 0
+// The delay is only real if it is HONORED: a per-partition deadline in the future suppresses the
+// redial even though every tick otherwise finds the same faulted partition.
+func TestKlinePartitionBackoffIsHonoredBeforeTheNextDial(t *testing.T) {
+	feed := newEpisodeFeed(
+		&episodePartition{id: 7, members: []string{"BTC/USDT"}, frames: 1, lastFrameAge: 90 * time.Second, faulted: true},
+		&episodePartition{id: 8, members: []string{"ETH/USDT"}, frames: 9, lastFrameAge: time.Second},
+	)
+	feed.restartErr[7] = errors.New("dial refused")
+
 	app := &App{
 		streamCtx:    context.Background(),
-		klineFeed:    &controlledKlineFeed{have: true, silent: 600},
-		klineSymbols: []string{"BTC/USDT"},
-		newKlineFeed: func(context.Context, string, string, string, func(string, candle.Candle)) klineFeed {
-			starts++
-			return &controlledKlineFeed{
-				have:   true,
-				silent: 600,
-				start:  func([]string) error { return errors.New("dial refused") },
-			}
-		},
+		klineFeed:    feed,
+		klineSymbols: []string{"BTC/USDT", "ETH/USDT"},
 	}
 	app.restartKlineFeedIfSilent(context.Background(), "binance", "future")
-	if starts != 1 {
-		t.Fatalf("first tick dials = %d, want 1", starts)
+	if got := feed.restartsFor(7); got != 1 {
+		t.Fatalf("first tick redials = %d, want 1", got)
 	}
-	if app.klineNextAttempt.IsZero() || !app.klineNextAttempt.After(time.Now()) {
-		t.Fatalf("next attempt = %v, want a future deadline after the failure", app.klineNextAttempt)
+	episode := app.klinePartitionEpisodes[7]
+	if episode == nil || episode.nextAttempt.IsZero() {
+		t.Fatalf("episode = %+v, want a scheduled next attempt after the failure", episode)
 	}
 
+	episode.nextAttempt = time.Now().Add(time.Hour)
 	app.restartKlineFeedIfSilent(context.Background(), "binance", "future")
-	if starts != 1 {
-		t.Fatalf("a tick inside the backoff dialed again (%d starts): the deadline is not honored", starts)
+	if got := feed.restartsFor(7); got != 1 {
+		t.Fatalf("a tick inside the partition's backoff redialed again (%d attempts): the deadline is not honored", got)
 	}
 
-	app.klineNextAttempt = time.Now().Add(-time.Second)
+	episode.nextAttempt = time.Now().Add(-time.Second)
 	app.restartKlineFeedIfSilent(context.Background(), "binance", "future")
-	if starts != 2 {
-		t.Fatalf("a tick after the deadline did not dial (%d starts)", starts)
-	}
-}
-
-// A feed that stayed healthy must clear the failure count; one that has not yet reached the
-// stability window must preserve it.
-func TestKlineHealthyResetsFailuresOnlyAfterTheStabilityWindow(t *testing.T) {
-	stable := &App{
-		klineHealthySince:       time.Now().Add(-time.Hour),
-		klineFailures:           5,
-		klineReconnectExhausted: true,
-	}
-	stable.noteKlineHealthy()
-	if stable.klineFailures != 0 || stable.klineReconnectExhausted {
-		t.Fatalf("stable feed kept failures=%d exhausted=%v", stable.klineFailures, stable.klineReconnectExhausted)
-	}
-
-	young := &App{
-		klineHealthySince:       time.Now(),
-		klineFailures:           5,
-		klineReconnectExhausted: true,
-	}
-	young.noteKlineHealthy()
-	if young.klineFailures != 5 || !young.klineReconnectExhausted {
-		t.Fatalf("young feed reset failures=%d exhausted=%v before the stability window",
-			young.klineFailures, young.klineReconnectExhausted)
+	if got := feed.restartsFor(7); got != 2 {
+		t.Fatalf("a tick after the deadline did not redial (%d attempts)", got)
 	}
 }

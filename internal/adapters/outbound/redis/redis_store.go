@@ -376,6 +376,24 @@ func (s *RedisStore) SeedCandlesBatch(ctx context.Context, exchange, marketType,
 					merged.High = bar.High
 					merged.Low = bar.Low
 				}
+				// A settled, STAMPED, AUTHORITATIVE read is the exchange's own record for the bucket.
+				// Adopt its completeness mark and provenance even when the existing row is marked: a
+				// repair exists to clear that mark, and preserving it here made clearing impossible —
+				// measured on BTC 4h/1d, where hasGap=1|p survived every operator proof while the
+				// ring was clear. AUTHORITY IS THE ENGINE'S RULE, not "has stamps": the record must be
+				// a total with a measured taker pair and must have settled past KlineSettleGraceMs
+				// (candle.IsAuthoritativeClosedTotal). A taker-less FetchOHLCV record or one fetched
+				// moments after the roll is still filling in; letting it clear the mark would publish
+				// a short bucket as exact. Unstamped cold seeds are excluded by the same test.
+				if bar.FetchedAt > 0 && bar.RequestedAt > 0 &&
+					CandleMergeSource(bar.Source) == CandleMergeSourceRESTTotal &&
+					candle.IsAuthoritativeClosedTotal(bar, timeframeMs, now) {
+					merged.HasGap = bar.HasGap
+					merged.GapKind = bar.GapKind
+					merged.Source = bar.Source
+					merged.FetchedAt = bar.FetchedAt
+					merged.RequestedAt = bar.RequestedAt
+				}
 				merged.LastUpdate = now
 				// A closed-bucket REST kline carries definitive order-flow totals; prefer it
 				// over a CVD-void row, while the > 0 gate avoids zeroing a live-rich one.

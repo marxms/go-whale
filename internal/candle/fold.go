@@ -210,6 +210,14 @@ func FoldFromChildren(kids []Candle, parentTS int64) Candle {
 	return parent
 }
 
+// SameSeedPersistedValues reports whether two candles are equal on the fields the COLD tier
+// actually round-trips: OHLCV and the taker pair. Source and the completeness mark have no
+// columns there — a read reconstructs Source="" and HasGap=false — so comparing them would make
+// every re-seeded bucket look changed and defeat the filter this function exists for.
+func SameSeedPersistedValues(a, b Candle) bool {
+	return SameFoldValues(a, b)
+}
+
 // SameFoldValues reports whether two candles are equal on the fields a fold preserves, using a
 // relative tolerance of 8 ulps. Non-finite values are never equal.
 func SameFoldValues(a, b Candle) bool {

@@ -2,9 +2,276 @@ package recovery
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/marxms/go-whale/internal/candle"
+	logger "github.com/marxms/go-whale/internal/platform/logging"
 )
+
+// exhaustRESTBudget pins the gate closed for the whole test: the token bucket has no token and
+// its clock is frozen, so allow() cannot refill.
+func exhaustRESTBudget(m *Manager) {
+	now := time.Now()
+	m.budget = newRESTBudget(1, 1)
+	m.budget.now = func() time.Time { return now }
+	m.budget.tokens = 0
+}
+
+// erroringFiller fails every fetch, exercising the real-retry path.
+type erroringFiller struct{ calls int }
+
+func (f *erroringFiller) Name() string { return "erroring" }
+func (f *erroringFiller) Fill(context.Context, HistorySource, FillRequest) (FillResult, error) {
+	f.calls++
+	return FillResult{}, errors.New("venue down")
+}
+
+// queuedRetries copies the scheduler's pending retries under its lock.
+func queuedRetries(s *MemoryRetryScheduler) []BackfillRetryJob {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]BackfillRetryJob, len(s.queue))
+	copy(out, s.queue)
+	return out
+}
+
+// TestBudgetExhaustionParksTheWholeJobWithoutAdvancingTheAttempt pins backpressure: no fetch was
+// made, so the deferral must not consume the attempt budget. The whole job is parked with a short
+// delay through the existing delayed lane, for bulk AND targeted repairs.
+func TestBudgetExhaustionParksTheWholeJobWithoutAdvancingTheAttempt(t *testing.T) {
+	target := time.Now().Add(-time.Hour).UnixMilli()
+	for _, tc := range []struct {
+		name string
+		job  RecoveryJob
+	}{
+		{
+			name: "bulk",
+			job: RecoveryJob{
+				ExchangeID: "binance", MarketType: "future", Symbol: "BTC/USDT",
+				DisconnectTime: time.Now().Add(-time.Minute), ReconnectTime: time.Now(),
+			},
+		},
+		{
+			name: "targeted",
+			job: RecoveryJob{
+				ExchangeID: "binance", MarketType: "future", Symbol: "BTC/USDT",
+				DisconnectTime: time.UnixMilli(target), ReconnectTime: time.UnixMilli(target),
+				TargetedTimeframe: "1m", TargetedBucket: target,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &capturingFiller{}
+			m := newTestManager(f, newRecordingWriter(), nil)
+			retries := &targetedRetryRecorder{}
+			m.retry = retries
+			exhaustRESTBudget(m)
+
+			job := tc.job
+			job.RetryAttempt = 3 // a retry already in flight must keep its budget
+			for i := 0; i < 4; i++ {
+				m.process(t.Context(), 0, job)
+				if len(f.got) != 0 {
+					t.Fatalf("budget-denied job issued a fetch after %d deferrals", i)
+				}
+				if len(m.delayed) != 1 {
+					t.Fatalf("delayed jobs = %d, want the whole job parked once", len(m.delayed))
+				}
+				parked := m.delayed[0].job
+				if parked.Delay <= 0 {
+					t.Fatalf("parked job Delay = %v, want a positive deferral delay", parked.Delay)
+				}
+				if parked.RetryAttempt != 3 {
+					t.Fatalf("parked RetryAttempt = %d, want 3: a deferral is not a retry", parked.RetryAttempt)
+				}
+				if tc.job.TargetedBucket > 0 &&
+					(parked.TargetedBucket != tc.job.TargetedBucket || parked.TargetedTimeframe != tc.job.TargetedTimeframe) {
+					t.Fatalf("parked targeted job lost its identity: %+v", parked)
+				}
+				if parked.window != tc.job.window {
+					t.Fatalf("parked window = %+v, want %+v", parked.window, tc.job.window)
+				}
+
+				m.delayed = nil
+				job = parked
+				job.Delay = 0 // as the delayed lane promotes it
+			}
+
+			if len(retries.jobs) != 0 {
+				t.Fatalf("deferrals scheduled %d retries, want 0", len(retries.jobs))
+			}
+			if len(f.got) != 0 {
+				t.Fatalf("filler calls = %d, want 0", len(f.got))
+			}
+		})
+	}
+}
+
+// TestGenuineFetchFailureAfterDeferralAdvancesAndStillTerminates keeps the attempt budget honest:
+// only a real fetch failure advances it, and the RetryMaxAttempts terminal path still applies.
+func TestGenuineFetchFailureAfterDeferralAdvancesAndStillTerminates(t *testing.T) {
+	log, _ := logger.NewCapture(logger.LevelDebug)
+	f := &erroringFiller{}
+	m := newTestManager(f, newRecordingWriter(), nil)
+	m.retry = NewMemoryRetryScheduler(log)
+
+	m.process(t.Context(), 0, RecoveryJob{
+		ExchangeID: "binance", MarketType: "future", Symbol: "BTC/USDT",
+		DisconnectTime: time.Now().Add(-time.Minute), ReconnectTime: time.Now(),
+		RetryAttempt: 1,
+	})
+	queued := queuedRetries(m.retry.(*MemoryRetryScheduler))
+	if len(queued) != 1 || queued[0].Attempt != 2 {
+		t.Fatalf("retry queue = %+v, want one entry at attempt 2: a real failure advances", queued)
+	}
+
+	terminalLog, sink := logger.NewCapture(logger.LevelDebug)
+	f2 := &erroringFiller{}
+	m2 := newTestManager(f2, newRecordingWriter(), nil)
+	m2.retry = NewMemoryRetryScheduler(terminalLog)
+	m2.process(t.Context(), 0, RecoveryJob{
+		ExchangeID: "binance", MarketType: "future", Symbol: "BTC/USDT",
+		DisconnectTime: time.Now().Add(-time.Minute), ReconnectTime: time.Now(),
+		RetryAttempt: RetryMaxAttempts,
+	})
+	if queued := queuedRetries(m2.retry.(*MemoryRetryScheduler)); len(queued) != 0 {
+		t.Fatalf("over-budget real attempt enqueued: %+v", queued)
+	}
+	if level, ok := sink.LevelOf("exceeded max retry attempts"); !ok || level != logger.LevelError {
+		t.Fatalf("terminal log level = %v ok=%v, want ERROR", level, ok)
+	}
+}
+
+// TestBudgetDeferralWarnIsRateLimitedButEveryDeferralIsCounted pins the operator experience: one
+// WARN per identity per minute, repeats at Debug, while the metric still counts every deferral.
+func TestBudgetDeferralWarnIsRateLimitedButEveryDeferralIsCounted(t *testing.T) {
+	capture, sink := logger.NewCapture(logger.LevelDebug)
+	f := &capturingFiller{}
+	m := newTestManager(f, newRecordingWriter(), nil)
+	m.log = capture
+	m.retry = &targetedRetryRecorder{}
+	deferred := 0
+	m.SetMetrics(Metrics{RESTBudgetDeferredTotal: func(_, _ string) { deferred++ }})
+	exhaustRESTBudget(m)
+
+	job := RecoveryJob{
+		ExchangeID: "binance", MarketType: "future", Symbol: "BTC/USDT",
+		DisconnectTime: time.Now().Add(-time.Minute), ReconnectTime: time.Now(),
+		RetryAttempt: 2,
+	}
+	for i := 0; i < 5; i++ {
+		m.process(t.Context(), 0, job)
+		if len(m.delayed) != 1 {
+			t.Fatalf("deferral %d parked %d jobs, want the deferral lane entry", i, len(m.delayed))
+		}
+		parked := m.delayed[0].job
+		m.delayed = nil
+		job = parked
+		job.Delay = 0
+	}
+
+	if deferred != 5 {
+		t.Fatalf("REST budget deferred metric = %d, want every one of the 5 deferrals", deferred)
+	}
+	warns, debugs := budgetDeferralLogCounts(sink)
+	if warns != 1 {
+		t.Fatalf("WARN lines = %d, want 1 per identity per minute", warns)
+	}
+	if debugs != 4 {
+		t.Fatalf("Debug lines = %d, want the 4 repeat deferrals", debugs)
+	}
+
+	// A different identity gets its own WARN.
+	other := job
+	other.Symbol = "ETH/USDT"
+	other.Delay = 0
+	m.process(t.Context(), 0, other)
+	warns, _ = budgetDeferralLogCounts(sink)
+	if warns != 2 {
+		t.Fatalf("WARN lines after a second identity = %d, want 2", warns)
+	}
+}
+
+func budgetDeferralLogCounts(sink *logger.Sink) (warns, debugs int) {
+	for _, record := range sink.Records() {
+		if !strings.Contains(record.Message, "REST budget exhausted") {
+			continue
+		}
+		switch record.Level {
+		case logger.LevelWarn:
+			warns++
+		case logger.LevelDebug:
+			debugs++
+		}
+	}
+	return warns, debugs
+}
+
+// TestPriorityJobsUseTheReservedBurstWhileBulkIsDeferred pins the gate: at the reserve, a bulk
+// job is deferred (metric counted) while a Priority job is admitted and reaches the filler.
+func TestPriorityJobsUseTheReservedBurstWhileBulkIsDeferred(t *testing.T) {
+	f := &capturingFiller{}
+	m := newTestManager(f, newRecordingWriter(), nil)
+	m.retry = &targetedRetryRecorder{}
+	deferred := 0
+	m.SetMetrics(Metrics{RESTBudgetDeferredTotal: func(_, _ string) { deferred++ }})
+
+	// Exactly at the reserve (25% of burst 8): bulk denied, priority admitted.
+	now := time.Now()
+	m.budget = newRESTBudget(1, 8)
+	m.budget.now = func() time.Time { return now }
+	m.budget.tokens = m.budget.burst * priorityReserveFraction
+
+	bulk := RecoveryJob{
+		ExchangeID: "binance", MarketType: "future", Symbol: "BTC/USDT",
+		DisconnectTime: time.Now().Add(-time.Minute), ReconnectTime: time.Now(),
+	}
+	m.process(t.Context(), 0, bulk)
+	if len(f.got) != 0 {
+		t.Fatalf("bulk job fetched at the priority reserve: %d fills", len(f.got))
+	}
+	if len(m.delayed) != 1 {
+		t.Fatalf("bulk job was not deferred at the reserve: delayed=%d", len(m.delayed))
+	}
+	if deferred != 1 {
+		t.Fatalf("deferral metric = %d, want the bulk denial counted", deferred)
+	}
+
+	target := candle.BucketTimestamp(time.Now().Add(-time.Hour).UnixMilli(), "1m")
+	priority := RecoveryJob{
+		ExchangeID: "binance", MarketType: "future", Symbol: "BTC/USDT",
+		DisconnectTime: time.UnixMilli(target), ReconnectTime: time.UnixMilli(target),
+		TargetedTimeframe: "1m", TargetedBucket: target, Priority: true,
+	}
+	m.process(t.Context(), 0, priority)
+	if len(f.got) != 1 {
+		t.Fatalf("priority job was not admitted at the reserve: fills=%d, want 1", len(f.got))
+	}
+	if deferred != 1 {
+		t.Fatalf("priority admission counted a deferral: metric=%d", deferred)
+	}
+}
+
+// TestBudgetDeferralWarnMapIsBounded keeps the rate-limit state from leaking when many distinct
+// identities are deferred.
+func TestBudgetDeferralWarnMapIsBounded(t *testing.T) {
+	log, _ := logger.NewCapture(logger.LevelDebug)
+	m := newTestManager(&capturingFiller{}, newRecordingWriter(), nil)
+	m.log = log
+	for i := 0; i < budgetWarnCap+64; i++ {
+		m.warnBudgetDeferred(0, "binance", "future", fmt.Sprintf("S%d/USDT", i), "1m")
+	}
+	m.budgetWarnMu.Lock()
+	size := len(m.budgetWarnedAt)
+	m.budgetWarnMu.Unlock()
+	if size > budgetWarnCap {
+		t.Fatalf("rate-limit map holds %d identities, want at most %d", size, budgetWarnCap)
+	}
+}
 
 // TestManagerQueueFull verifies that when the queue is full, excess jobs are
 // coalesced into the pending backlog.
@@ -38,6 +305,17 @@ func TestManagerQueueFull(t *testing.T) {
 	}
 	if stats.Failed != 0 {
 		t.Errorf("expected 0 failed, got %d", stats.Failed)
+	}
+
+	// A batch job is BULK work: it must not carry the priority flag that protects the budget
+	// reserve for proof/operator repairs.
+	select {
+	case job := <-m.queue.Read():
+		if job.Priority {
+			t.Fatal("EnqueueBatch marked a bulk job as priority")
+		}
+	default:
+		t.Fatal("batch job missing from the queue")
 	}
 }
 
