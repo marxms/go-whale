@@ -45,7 +45,7 @@ const (
 	// backoff a failed dial pays: a dial that succeeds and dies in seconds must not reset it.
 	reconnectStabilityFloor = 30 * time.Second
 	// reconnectShortFloor is the minimum wait before redialing a socket that died young.
-	// Measured in PRD: 42% of retained closes (36/85) were on sockets younger than 30 s, in
+	// Production measurements: 42% of retained closes (36/85) were on sockets younger than 30 s, in
 	// sequence on the same partition (1.2 s, 1.3 s, 1.4 s...). Redialing sooner turns one
 	// flapping edge into the whole partition's outage.
 	reconnectShortFloor = 5 * time.Second

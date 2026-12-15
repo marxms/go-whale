@@ -58,7 +58,7 @@ func TestTradeBuffer_Append_HonorsCap(t *testing.T) {
 func TestTradeBuffer_PreallocIsBoundedButGrowsToCap(t *testing.T) {
 	buf := NewTradeBuffer("SNDKUSDT", 12000)
 	if got := cap(buf.trades); got != tradeInitialPrealloc {
-		t.Fatalf("prealloc=%d, want %d — o cap alto não pode pré-alocar 12000 por símbolo", got, tradeInitialPrealloc)
+		t.Fatalf("prealloc=%d, want %d — a high cap must not pre-allocate 12000 per symbol", got, tradeInitialPrealloc)
 	}
 	for index := 0; index < 12000; index++ {
 		if buf.Append(trade.Trade{ID: strconv.Itoa(index)}) {

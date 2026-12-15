@@ -16,9 +16,9 @@ func TestReconcileDerivedMarksClearsTheLastClosedNativeParent(t *testing.T) {
 	const ex, mt, sym = "binance", "future", "RECONCILE/USDT"
 	ce := NewCandleEngine(map[string]int{"default": 100})
 	ce.RegisterDerivedScope(ex, mt, "5m")
-	// A limpeza da marca é uma REVISÃO: sem publicá-la, o analyzer só reavalia o fluxo no
-	// próximo close do TF (1w = semanal) ou na rotação do guard. Este callback é o elo que
-	// o app liga ao `candle.revised` do Redis.
+	// Clearing the mark is a REVISION: without publishing it, the analyzer only re-evaluates
+	// the flow on the next timeframe close (1w = weekly) or guard rotation. This callback is
+	// the link the app wires to the Redis `candle.revised` event.
 	var revised []candle.Candle
 	ce.OnSeedCandleRevised(func(_ CompositeKey, c candle.Candle) { revised = append(revised, c) })
 

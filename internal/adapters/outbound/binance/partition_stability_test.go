@@ -127,7 +127,7 @@ func TestPartitionReconnectPathUsesTheStabilityDelay(t *testing.T) {
 }
 
 // A request older than the live socket is stale: the partition was already restored after the
-// failure it names. Acting on it tears down a healthy connection — the pattern 77cdeab fought.
+// failure it names. Acting on it tears down a healthy connection — the failure mode this guard prevents.
 func TestPartitionAlreadyRestoredDetectsStaleRequests(t *testing.T) {
 	c := NewSDKClient(streaming.ClientConfig{TradeBufferSize: 10, MarketType: "swap"})
 	t.Cleanup(func() { _ = c.Close() })

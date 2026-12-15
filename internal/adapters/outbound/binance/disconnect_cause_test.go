@@ -47,7 +47,7 @@ func TestClassifyDisconnect(t *testing.T) {
 	}
 }
 
-// TestClose1006WithoutFrameIsTransportUnattributed is the named SPC-13 proof: 1006 is the
+// TestClose1006WithoutFrameIsTransportUnattributed pins the classification: 1006 is the
 // local stack reporting that NO close frame arrived (RFC 6455 §7.4.1 reserves it and forbids
 // sending it). The label must not blame the venue, and it must stay distinct from a real close
 // frame carrying a documented code.

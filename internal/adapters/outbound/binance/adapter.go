@@ -87,7 +87,7 @@ type SDKClient struct {
 	// from the dial rotation for 5 minutes (shared by every partition of this client).
 	edgeBreaker *binancews.EdgeBreaker
 	// Partition reconnect stability. The backoff engaged only on a FAILED dial; a dial that
-	// succeeded and died seconds later reset it. Measured in PRD on 2026-11-21: 7 reconnects
+	// succeeded and died seconds later reset it. Production measurements: 7 reconnects
 	// in 17 s, each new socket alive 1-4 s, ~214k tape trades lost and repaired. A socket
 	// must live reconnectStabilityFloor before the next reconnect dials immediately.
 	partitionStabilityMu sync.Mutex

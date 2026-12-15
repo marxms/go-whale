@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// TestKlineBackoffIsBoundedAndNotFixed30s is the named SPC-11 proof: the redial interval grows
+// TestKlineBackoffIsBoundedAndNotFixed30s pins the policy: the redial interval grows
 // from 1s and stops at 30s with full jitter. There is no attempt ceiling any more: attempts keep
 // producing a bounded delay for the life of the process instead of a terminal state.
 func TestKlineBackoffIsBoundedAndNotFixed30s(t *testing.T) {

@@ -57,7 +57,7 @@ func TestCloseEvidenceMarksOurOwnShutdown(t *testing.T) {
 	}
 }
 
-// TestCloseEvidenceCarriesDialAgeAndStreams is the named T24 proof: the evidence retained at
+// TestCloseEvidenceCarriesDialAgeAndStreams pins the close evidence: the evidence retained at
 // close says how long the socket lived, how many streams it carried and, when the owner knows
 // it, how fresh the sister partition was.
 func TestCloseEvidenceCarriesDialAgeAndStreams(t *testing.T) {

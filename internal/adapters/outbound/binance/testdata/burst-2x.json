@@ -1,5 +1,5 @@
 {
-  "source": "SNDK/USDT gap-recovery burst 2026-11-23T01:44:20Z: max_fill=5000 e 182 BUFFER_OVERFLOW no mesmo dreno, portanto >=5182 trades antes do dreno; 2x do limite inferior por TRD-07; cap ajustado para 12000",
+  "source": "synthetic 2x burst stress fixture: replay rate 10364 trades/s over 10364 trades against a resolved cap of 12000, derived from a measured 5182 trades/s peak",
   "exchange": "binance",
   "marketType": "future",
   "symbol": "SNDK/USDT",

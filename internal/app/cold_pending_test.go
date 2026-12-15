@@ -56,7 +56,7 @@ func TestColdDropMarksPendingAndSchedulesRepair(t *testing.T) {
 	app.onCandleClose(key, closed)
 
 	pendingKey := "cold:pending:binance:future:BTC/USDT:5m:1700000000000"
-	// A marca é escrita pelo dono, fora do reader: o teste espera o dono, não o chamador.
+	// The marker is written by the owner, outside the reader: the test waits for the owner, not the caller.
 	deadline := time.Now().Add(2 * time.Second)
 	for !mr.Exists(pendingKey) && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)

@@ -40,11 +40,11 @@ func TestHealthReportExposesPerPartitionRows(t *testing.T) {
 	if report.Partitions[1].ID != 2 || report.Partitions[1].LastFrameAgeMs != 90_000 {
 		t.Fatalf("second partition = %+v, want id=2 age=90000", report.Partitions[1])
 	}
-	// Reconnects e o último close fazem parte da linha, não só de um teste vizinho.
+	// Reconnects and the last close are part of the row, not only of a neighboring test.
 	if report.Partitions[0].LastCloseAtMs == 0 || report.Partitions[1].Reconnects != 2 {
 		t.Fatalf("per-partition rows lost reconnects/last close: %+v", report.Partitions)
 	}
-	// Símbolos sem produtor por partição: a partição silenciosa carrega todos os seus.
+	// Symbols without a producer per partition: the silent partition carries all of its own.
 	if report.Partitions[1].SilentSymbols != 301 || report.Partitions[0].SilentSymbols != 0 {
 		t.Fatalf("silent symbols = %d/%d, want 0/301",
 			report.Partitions[0].SilentSymbols, report.Partitions[1].SilentSymbols)

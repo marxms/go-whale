@@ -10,9 +10,9 @@ import (
 	"time"
 )
 
-// burstFixture é imutável: nasce do maior burst por símbolo medido na janela
-// instrumentada, e o teste replaya exatamente 2× aquela taxa. O arquivo nomeia
-// a fonte, o símbolo e a taxa; sem essa origem o número não é uma medição.
+// burstFixture is immutable: it holds a synthetic stress profile derived from a
+// measured per-symbol burst, and the test replays exactly 2x that rate. The file
+// names the source, symbol and rate; without that origin the number is not a measurement.
 type burstFixture struct {
 	Source                  string  `json:"source"`
 	Exchange                string  `json:"exchange"`
@@ -26,41 +26,40 @@ type burstFixture struct {
 	ResolvedCap             int     `json:"resolvedCap"`
 }
 
-// TestBurst2xFromMeasuredPeakHasNoLocalDrops é o contrato de TRD-07 no nível
-// em que a perda local acontece: o callback do adapter enche o buffer do
-// símbolo. Duas vezes o maior burst medido precisa caber no cap resolvido e
-// ser drenado na ordem de chegada, sem um único BUFFER_OVERFLOW.
+// TestBurst2xFromMeasuredPeakHasNoLocalDrops pins the contract at the level where
+// local loss happens: the adapter callback fills the symbol buffer. Twice the
+// measured peak must fit in the resolved cap and drain in arrival order with zero
+// BUFFER_OVERFLOW.
 //
-// O mutante que este teste mata é um cap abaixo do burst: basta reduzir
-// ResolvedCap para metade de BurstTrades numa cópia isolada do repositório para
-// o callback classificar os trades excedentes como BUFFER_OVERFLOW e o teste
-// reprovar. O cap de produção não é “generoso por acaso”: ele é o valor medido
-// que o fixture registra e o teste exige.
+// The mutant this test kills is a cap below the burst: halving ResolvedCap in an
+// isolated copy of the repository makes the callback classify the excess trades as
+// BUFFER_OVERFLOW and fails the test. The production cap is not "generous by
+// accident": it is the measured value the fixture records and the test requires.
 func TestBurst2xFromMeasuredPeakHasNoLocalDrops(t *testing.T) {
 	raw, err := os.ReadFile("testdata/burst-2x.json")
 	if err != nil {
-		t.Fatalf("fixture de burst ausente: %v", err)
+		t.Fatalf("burst fixture is missing: %v", err)
 	}
 	var fixture burstFixture
 	if err := json.Unmarshal(raw, &fixture); err != nil {
-		t.Fatalf("fixture de burst inválida: %v", err)
+		t.Fatalf("invalid burst fixture: %v", err)
 	}
 	if fixture.Source == "" || fixture.Exchange == "" || fixture.Symbol == "" {
-		t.Fatalf("fixture sem fonte/venue/símbolo: %+v", fixture)
+		t.Fatalf("fixture is missing source/venue/symbol: %+v", fixture)
 	}
 	if fixture.Multiplier != 2 {
-		t.Fatalf("multiplier=%v, want exatamente 2", fixture.Multiplier)
+		t.Fatalf("multiplier=%v, want exactly 2", fixture.Multiplier)
 	}
 	if math.Abs(fixture.RatePerSec-2*fixture.MeasuredPeakBurstPerSec) > 1e-9 {
 		t.Fatalf(
-			"ratePerSec=%v não é 2× o pico medido %v",
+			"ratePerSec=%v is not 2x the measured peak %v",
 			fixture.RatePerSec,
 			fixture.MeasuredPeakBurstPerSec,
 		)
 	}
 	if fixture.BurstTrades < 1 || fixture.ResolvedCap < fixture.BurstTrades {
 		t.Fatalf(
-			"burst de %d trades não cabe no cap resolvido %d: o pico medido não foi absorvido",
+			"burst of %d trades does not fit the resolved cap %d: the measured peak was not absorbed",
 			fixture.BurstTrades,
 			fixture.ResolvedCap,
 		)
@@ -83,10 +82,10 @@ func TestBurst2xFromMeasuredPeakHasNoLocalDrops(t *testing.T) {
 	}
 
 	if got := client.tradesDropped.Load(); got != 0 {
-		t.Fatalf("tradesDropped=%d, want 0 local drops no burst de 2×", got)
+		t.Fatalf("tradesDropped=%d, want 0 local drops in the 2x burst", got)
 	}
 	if len(sink.classified) != 0 {
-		t.Fatalf("drops classificados no burst: %+v", sink.classified)
+		t.Fatalf("classified drops in burst: %+v", sink.classified)
 	}
 	if got := client.tradesIn.Load(); got != uint64(fixture.BurstTrades) { //nolint:gosec // G115: fixture.BurstTrades is validated positive above and bounded by the fixture.
 		t.Fatalf("tradesIn=%d, want %d", got, fixture.BurstTrades)
@@ -96,7 +95,7 @@ func TestBurst2xFromMeasuredPeakHasNoLocalDrops(t *testing.T) {
 	stats := buffer.stats()
 	if stats.Current != fixture.BurstTrades || stats.Max != fixture.BurstTrades {
 		t.Fatalf(
-			"fill=%d max=%d, want ambos %d — o high-water mark prova que o burst inteiro entrou",
+			"fill=%d max=%d, want both %d — the high-water mark proves the whole burst entered",
 			stats.Current,
 			stats.Max,
 			fixture.BurstTrades,
@@ -112,17 +111,17 @@ func TestBurst2xFromMeasuredPeakHasNoLocalDrops(t *testing.T) {
 	for index, item := range flushed {
 		id, err := strconv.ParseInt(item.ID, 10, 64)
 		if err != nil {
-			t.Fatalf("trade %d com id não numérico %q", index, item.ID)
+			t.Fatalf("trade %d has non-numeric id %q", index, item.ID)
 		}
 		if id <= previous {
-			t.Fatalf("ordem quebrada no índice %d: id %d após %d", index, id, previous)
+			t.Fatalf("order broken at index %d: id %d after %d", index, id, previous)
 		}
 		previous = id
 		volume += item.Amount
 	}
 	if volume != float64(fixture.BurstTrades) {
 		t.Fatalf(
-			"volume drenado=%v, want %d — a ordem/volume não correspondem ao burst",
+			"drained volume=%v, want %d — order/volume do not match the burst",
 			volume,
 			fixture.BurstTrades,
 		)

@@ -132,7 +132,7 @@ func TestHotWriterRecordsDropAndOldestPending(t *testing.T) {
 	if stats.OldestPendingAge <= 0 {
 		t.Fatalf("oldest pending age = %v, want > 0", stats.OldestPendingAge)
 	}
-	// O PRIMEIRO drop é nomeado, não só contado: o símbolo e o motivo saem no log.
+	// The FIRST drop is named, not just counted: the symbol and reason reach the log.
 	level, found := sink.LevelOf("dropped a closed bucket")
 	if !found || level != logger.LevelWarn {
 		t.Fatalf("first drop log = %s (found=%v), want WARN", level, found)

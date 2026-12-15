@@ -271,7 +271,7 @@ func TestOnCandleRevisedDoesNotReemitClose(t *testing.T) {
 	}
 }
 
-// TestRedisStallDoesNotBlockTheClosePath is the SPC-14 ratchet on the path the reader actually
+// TestRedisStallDoesNotBlockTheClosePath is the regression guard on the path the reader actually
 // calls: the cold_pending marker is written by a bounded owner, so a Redis that never answers
 // cannot hold onCandleClose. Before the owner existed, the Set ran inline with a 2s deadline.
 func TestRedisStallDoesNotBlockTheClosePath(t *testing.T) {

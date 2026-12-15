@@ -48,7 +48,7 @@ func TestDropEventsFiveReasonsMatchLegacyAggregate(t *testing.T) {
 	}
 
 	if len(trade.DropReasons()) != 5 {
-		t.Fatalf("taxonomia mudou: %d razões, o contrato tem 5", len(trade.DropReasons()))
+		t.Fatalf("taxonomy changed: %d reasons, contract has 5", len(trade.DropReasons()))
 	}
 	if sink.legacy != 5 || len(sink.classified) != 5 {
 		t.Fatalf("legacy=%d classified=%d, want 5/5", sink.legacy, len(sink.classified))
@@ -56,13 +56,13 @@ func TestDropEventsFiveReasonsMatchLegacyAggregate(t *testing.T) {
 	for index, want := range trade.DropReasons() {
 		event := sink.classified[index]
 		if event.Reason != want || !event.Reason.Valid() {
-			t.Fatalf("evento %d: reason=%q, want %q", index, event.Reason, want)
+			t.Fatalf("event %d: reason=%q, want %q", index, event.Reason, want)
 		}
 		if event.Exchange != "binance" || event.MarketType != string(market.Future) {
-			t.Fatalf("evento %d: venue=%q market=%q", index, event.Exchange, event.MarketType)
+			t.Fatalf("event %d: venue=%q market=%q", index, event.Exchange, event.MarketType)
 		}
 		if event.Symbol != "BTC/USDT" || event.Partition != 7 {
-			t.Fatalf("evento %d: symbol=%q partition=%d", index, event.Symbol, event.Partition)
+			t.Fatalf("event %d: symbol=%q partition=%d", index, event.Symbol, event.Partition)
 		}
 	}
 }
@@ -92,21 +92,21 @@ func TestTradeCallbackRoutesDropsWithRealPartition(t *testing.T) {
 	for index, reason := range want {
 		event := sink.classified[index]
 		if event.Reason != reason {
-			t.Fatalf("evento %d: reason=%q, want %q", index, event.Reason, reason)
+			t.Fatalf("event %d: reason=%q, want %q", index, event.Reason, reason)
 		}
 		if event.Partition != 3 || event.Symbol != "BTC/USDT" {
-			t.Fatalf("evento %d: symbol=%q partition=%d, want BTC/USDT/3", index, event.Symbol, event.Partition)
+			t.Fatalf("event %d: symbol=%q partition=%d, want BTC/USDT/3", index, event.Symbol, event.Partition)
 		}
 	}
 	if sink.legacy != len(want) {
-		t.Fatalf("legacy=%d, want %d (agregado deve ser a soma dos classificados)", sink.legacy, len(want))
+		t.Fatalf("legacy=%d, want %d (legacy must be the sum of classified drops)", sink.legacy, len(want))
 	}
 	if got := client.tradesDropped.Load(); got != uint64(len(want)) {
 		t.Fatalf("tradesDropped=%d, want %d", got, len(want))
 	}
 	// Ingested and dropped are disjoint: only the stored trade advanced tradesIn.
 	if got := client.tradesIn.Load(); got != 1 {
-		t.Fatalf("tradesIn=%d, want 1 — o drop não pode avançar o contador de ingeridos", got)
+		t.Fatalf("tradesIn=%d, want 1 — a drop must not advance ingested count", got)
 	}
 }
 
@@ -122,16 +122,16 @@ func TestCallbackRecoverRoutesPanicWithPartition(t *testing.T) {
 	client.tradeCallback("BTC/USDT", 5)([]byte(`{"e":"aggTrade","s":"BTC/USDT","a":1,"p":"101.5","q":"2","T":1793882096789,"m":false}`))
 
 	if len(sink.classified) != 1 || sink.classified[0].Reason != trade.DropPanic {
-		t.Fatalf("panic não virou PANIC: %+v", sink.classified)
+		t.Fatalf("panic did not become PANIC: %+v", sink.classified)
 	}
 	event := sink.classified[0]
 	if event.Symbol != "BTC/USDT" || event.Partition != 5 {
-		t.Fatalf("localização do panic: symbol=%q partition=%d", event.Symbol, event.Partition)
+		t.Fatalf("panic location: symbol=%q partition=%d", event.Symbol, event.Partition)
 	}
 	if sink.legacy != 1 || client.tradesDropped.Load() != 1 {
 		t.Fatalf("legacy=%d counter=%d, want 1/1", sink.legacy, client.tradesDropped.Load())
 	}
 	if got := client.tradesIn.Load(); got != 0 {
-		t.Fatalf("tradesIn=%d, want 0 — um panic não pode contar como ingerido", got)
+		t.Fatalf("tradesIn=%d, want 0 — a panic must not count as ingested", got)
 	}
 }

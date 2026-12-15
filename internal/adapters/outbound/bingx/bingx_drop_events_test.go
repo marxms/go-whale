@@ -93,22 +93,22 @@ func TestBingXCleanupCountsEveryDiscardWithPoolPartition(t *testing.T) {
 			perSymbol[event.Symbol]++
 		}
 		if perSymbol["BTC/USDT"] != 3 || perSymbol["ETH/USDT"] != 2 {
-			t.Fatalf("run %d: per-symbol=%v, want BTC/USDT:3 ETH/USDT:2 — uma contagem por item", run, perSymbol)
+			t.Fatalf("run %d: per-symbol=%v, want BTC/USDT:3 ETH/USDT:2 — one count per item", run, perSymbol)
 		}
 		if got := client.tradesDropped.Load(); got != 5 {
-			t.Fatalf("run %d: tradesDropped=%d, want 5 (legacy == soma classificada)", run, got)
+			t.Fatalf("run %d: tradesDropped=%d, want 5 (legacy == sum of classified drops)", run, got)
 		}
 		if got := client.ConnectionStats().TradesDropped; got != 5 {
 			t.Fatalf("run %d: ConnectionStats=%d, want 5", run, got)
 		}
 		if queue.calls != 0 {
-			t.Fatalf("run %d: cleanup enfileirou gap de provider (%d) — descarte local não é missing", run, queue.calls)
+			t.Fatalf("run %d: cleanup enqueued a provider gap (%d) — a local discard is not missing", run, queue.calls)
 		}
 
 		// Buffers were reset to empty: the same cleanup must not count again.
 		client.cleanupOnError(errors.New("second disconnect"))
 		if len(capture.events) != 5 {
-			t.Fatalf("run %d: segundo cleanup duplicou drops (%d)", run, len(capture.events))
+			t.Fatalf("run %d: second cleanup duplicated drops (%d)", run, len(capture.events))
 		}
 	}
 }
@@ -156,10 +156,10 @@ func TestBingXMalformedAndOverflowUseRecordDrop(t *testing.T) {
 		t.Fatalf("reasons=%v, want 1 malformed / 2 overflow", reasons)
 	}
 	if got := client.tradesDropped.Load(); got != uint64(len(capture.events)) {
-		t.Fatalf("tradesDropped=%d, classified=%d — legacy deve ser a soma classificada", got, len(capture.events))
+		t.Fatalf("tradesDropped=%d, classified=%d — legacy must equal the sum of classified drops", got, len(capture.events))
 	}
 	if got := client.tradesIn.Load(); got != 2 {
-		t.Fatalf("tradesIn=%d, want 2 (um por símbolo)", got)
+		t.Fatalf("tradesIn=%d, want 2 (one per symbol)", got)
 	}
 	overflowLines := 0
 	malformedLines := 0
@@ -172,18 +172,18 @@ func TestBingXMalformedAndOverflowUseRecordDrop(t *testing.T) {
 		}
 	}
 	if overflowLines != 2 {
-		t.Fatalf("overflow log lines=%d, want 2 — first log por símbolo/local, não global", overflowLines)
+		t.Fatalf("overflow log lines=%d, want 2 — first log per symbol/location, not global", overflowLines)
 	}
 	if malformedLines != 1 {
-		t.Fatalf("malformed log lines=%d, want 1 por local", malformedLines)
+		t.Fatalf("malformed log lines=%d, want 1 per location", malformedLines)
 	}
 }
 
-// O par de teardown: a série classificada nasce em recordDrop e morre em Unsubscribe.
-// O pool é o que o HybridManager chama, então é ele que precisa provar o hook — no
-// mesmo ponto em que o buffer do símbolo é limpo, com o rótulo canônico "future"
-// (config "swap") e sem tocar em outro símbolo. Três ciclos não podem duplicar a
-// limpeza nem crescer o histórico; um segundo Unsubscribe não pode entrar em pânico.
+// The teardown pair: the classified series is born in recordDrop and dies in Unsubscribe.
+// The pool is what HybridManager calls, so it must prove the hook at the same point where
+// the symbol buffer is cleared, with the canonical "future" label (config "swap") and
+// without touching another symbol. Three cycles must not duplicate cleanup or grow the
+// history; a second Unsubscribe must not panic.
 func TestBingXPoolUnsubscribeDeletesClassifiedDropSeries(t *testing.T) {
 	capture := &bingxDropCapture{}
 	pool := newBingXPool(ClientConfig{ExchangeID: "bingx", MarketType: "swap"})
@@ -268,6 +268,6 @@ func TestBingXPoolAssignsPartitionBeforeConnect(t *testing.T) {
 		t.Fatalf("Subscribe error=%v, want the connect seam's sentinel (no network dial)", err)
 	}
 	if len(observed) != 1 || observed[0] != 1 {
-		t.Fatalf("partition at Connect=%v, want [1] — SetPartition precisa ocorrer antes do Connect", observed)
+		t.Fatalf("partition at Connect=%v, want [1] — SetPartition must run before Connect", observed)
 	}
 }

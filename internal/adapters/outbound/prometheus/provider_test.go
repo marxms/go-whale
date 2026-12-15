@@ -219,7 +219,7 @@ func TestNew_DefinesTheWholeMetricInventory(t *testing.T) {
 		}
 	}
 	if len(expected) != 122 {
-		t.Fatalf("inventory has %d names, want the 122 definitions T44 moved plus telemetry additions", len(expected))
+		t.Fatalf("inventory has %d names, want the 122 baseline definitions plus telemetry additions", len(expected))
 	}
 	// The histogram bucket boundaries are part of the wire contract.
 	assertBuckets(t, reg, "gowhale_coinalyze_cycle_duration_seconds", []float64{30, 60, 120, 240, 480, 960, 1920, 3840, 7680, 15360})

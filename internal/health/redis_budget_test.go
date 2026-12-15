@@ -287,7 +287,7 @@ func TestDockerHostConfigMemory_UnreachableDaemonIsAnErrorNotZeroLimit(t *testin
 
 // TestHealthAlarmsBeforeAuthoritativeEviction proves the alarm precedes the first eviction: with
 // evicted_keys still at zero, crossing the declared occupancy ratio must already alert, so an
-// authoritative key is not evicted before anyone was told. It is the SPC-21 ratchet.
+// authoritative key is not evicted before anyone was told. It is the eviction-order guard.
 func TestHealthAlarmsBeforeAuthoritativeEviction(t *testing.T) {
 	monitor := NewRedisBudgetMonitor(0.8)
 

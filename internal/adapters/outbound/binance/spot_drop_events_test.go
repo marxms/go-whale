@@ -26,13 +26,13 @@ func TestSpotDropEventsFiveReasonsMatchLegacyAggregate(t *testing.T) {
 	for index, want := range trade.DropReasons() {
 		event := sink.classified[index]
 		if event.Reason != want {
-			t.Fatalf("evento %d: reason=%q, want %q", index, event.Reason, want)
+			t.Fatalf("event %d: reason=%q, want %q", index, event.Reason, want)
 		}
 		if event.Exchange != "binance" || event.MarketType != string(market.Spot) {
-			t.Fatalf("evento %d: venue=%q market=%q", index, event.Exchange, event.MarketType)
+			t.Fatalf("event %d: venue=%q market=%q", index, event.Exchange, event.MarketType)
 		}
 		if event.Symbol != "BTC/USDT" || event.Partition != 11 {
-			t.Fatalf("evento %d: symbol=%q partition=%d", index, event.Symbol, event.Partition)
+			t.Fatalf("event %d: symbol=%q partition=%d", index, event.Symbol, event.Partition)
 		}
 	}
 	if got := client.tradesDropped.Load(); got != 5 {
@@ -65,16 +65,16 @@ func TestSpotCallbackRoutesDropsWithRealPartition(t *testing.T) {
 	for index, reason := range want {
 		event := sink.classified[index]
 		if event.Reason != reason || event.MarketType != string(market.Spot) {
-			t.Fatalf("evento %d: reason=%q market=%q, want %q/spot", index, event.Reason, event.MarketType, reason)
+			t.Fatalf("event %d: reason=%q market=%q, want %q/spot", index, event.Reason, event.MarketType, reason)
 		}
 		if event.Partition != 4 || event.Symbol != "BTC/USDT" {
-			t.Fatalf("evento %d: symbol=%q partition=%d, want BTC/USDT/4", index, event.Symbol, event.Partition)
+			t.Fatalf("event %d: symbol=%q partition=%d, want BTC/USDT/4", index, event.Symbol, event.Partition)
 		}
 	}
 	if sink.legacy != len(want) {
 		t.Fatalf("legacy=%d, want %d", sink.legacy, len(want))
 	}
 	if got := client.tradesIn.Load(); got != 1 {
-		t.Fatalf("tradesIn=%d, want 1 — drop não avança ingeridos", got)
+		t.Fatalf("tradesIn=%d, want 1 — a drop must not advance ingested count", got)
 	}
 }
