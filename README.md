@@ -11,7 +11,7 @@ GoWhale ingests public exchange streams, aggregates trades into canonical OHLCV
 candles with measured taker flow, serves them over HTTP and WebSocket, and keeps a
 Redis hot tier with an optional QuestDB cold tier.
 
-![Go 1.26.10](https://img.shields.io/badge/Go-1.26.10-00ADD8)
+![Go 1.26.12](https://img.shields.io/badge/Go-1.26.12-00ADD8)
 ![License MIT](https://img.shields.io/badge/license-MIT-blue)
 ![Status pre-1.0](https://img.shields.io/badge/status-pre--1.0-orange)
 
@@ -116,7 +116,7 @@ and has a closed bucket.
 
 ### From source
 
-Requirements: Go 1.26.10 (the pinned toolchain; `GOTOOLCHAIN=auto` downloads it if
+Requirements: Go 1.26.12 (the pinned toolchain; `GOTOOLCHAIN=auto` downloads it if
 needed) and Redis 8.x.
 
 ```bash
