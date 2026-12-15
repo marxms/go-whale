@@ -250,8 +250,11 @@ func TestRestBudgetRefillKeepsTheSustainedBulkRate(t *testing.T) {
 	}
 
 	// The bulk drain stops at the reserve; priority may still take those two tokens.
-	if !b.allow(true) || !b.allow(true) {
-		t.Fatal("priority could not use the reserve after the bulk refill")
+	if !b.allow(true) {
+		t.Fatal("priority could not use the first reserve token after the bulk refill")
+	}
+	if !b.allow(true) {
+		t.Fatal("priority could not use the second reserve token after the bulk refill")
 	}
 	if b.allow(true) {
 		t.Fatal("priority admitted with an empty bucket")

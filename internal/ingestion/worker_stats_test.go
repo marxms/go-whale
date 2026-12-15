@@ -120,7 +120,7 @@ func TestScheduleClientsConcurrentEnqueuesExactlyOnce(t *testing.T) {
 	const racers = 128
 	start := make(chan struct{})
 	var wg sync.WaitGroup
-	for index := 0; index < racers; index += 1 {
+	for index := 0; index < racers; index++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -170,7 +170,7 @@ func TestScheduleClientsMutantLoadStoreDoubleEnqueues(t *testing.T) {
 	barrier := &sync.WaitGroup{}
 	barrier.Add(racers)
 	var wg sync.WaitGroup
-	for index := 0; index < racers; index += 1 {
+	for index := 0; index < racers; index++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

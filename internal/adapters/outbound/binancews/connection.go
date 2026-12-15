@@ -484,11 +484,11 @@ func (c *Connection) dialContext(ctx context.Context, network, addr string) (net
 	if c.ID != 0 {
 		start = c.ID % len(targets)
 	}
-	offset := int(c.edgeCursor.Add(1) - 1)
+	offset := (c.edgeCursor.Add(1) - 1) % uint64(len(targets))
 	dialer := newSocketDialer()
 	var lastErr error
 	for i := 0; i < len(targets); i++ {
-		target := targets[(start+offset+i)%len(targets)]
+		target := targets[(start+int(offset)+i)%len(targets)] //nolint:gosec // G115: offset is bounded by % len(targets) before conversion.
 		conn, err := dialer.DialContext(ctx, network, target)
 		if err == nil {
 			return conn, nil

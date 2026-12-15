@@ -224,11 +224,11 @@ func (c *pendingColdStore) WriteBatches(context.Context, map[candle.SeriesKey][]
 	return nil
 }
 
-func (c *pendingColdStore) QueryRange(_ context.Context, _, _, _, _ string, from, to time.Time, limit int) ([]candle.Candle, error) {
+func (c *pendingColdStore) QueryRange(ctx context.Context, _, _, _, _ string, from, to time.Time, limit int) ([]candle.Candle, error) {
 	if !c.applied.Load() {
 		return nil, nil
 	}
-	return (&scoreRangeColdStore{rows: c.rows}).QueryRange(context.Background(), "", "", "", "", from, to, limit)
+	return (&scoreRangeColdStore{rows: c.rows}).QueryRange(ctx, "", "", "", "", from, to, limit)
 }
 
 func (c *pendingColdStore) GetOldestTimestamp(context.Context, string, string, string, string) (time.Time, error) {

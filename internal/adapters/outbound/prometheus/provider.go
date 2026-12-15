@@ -51,6 +51,9 @@ const (
 	labelMarket     = "market"
 	labelCapability = "capability"
 	labelChannel    = "channel"
+	labelCause      = "cause"
+	labelPartition  = "partition"
+	labelResult     = "result"
 )
 
 // Provider holds every registered collector and exposes the owning-package ports.
@@ -172,7 +175,7 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		Namespace: namespaceGowhale, Subsystem: subsystemBinanceSDK,
 		Name: "disconnect_cause_total",
 		Help: "WebSocket disconnects by classified cause (close_<code>/tcp_reset/eof/io_timeout/...), captured from the SDK ErrorChan.",
-	}, []string{labelExchange, labelMarketType, "cause"})
+	}, []string{labelExchange, labelMarketType, labelCause})
 	lastMessageAge := prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: namespaceGowhale, Subsystem: subsystemBinanceSDK,
 		Name: "last_message_age_seconds",
@@ -182,7 +185,7 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		Namespace: namespaceGowhale, Subsystem: subsystemBinanceSDK,
 		Name: "partition_stale_fraction",
 		Help: "Fraction of a partition's symbols stale per the liveness ledger",
-	}, []string{labelExchange, labelMarketType, "partition"})
+	}, []string{labelExchange, labelMarketType, labelPartition})
 	healthState := prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: namespaceGowhale, Subsystem: subsystemBinanceSDK,
 		Name: "health_state",
@@ -202,7 +205,7 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		Namespace: namespaceGowhale, Subsystem: subsystemStream,
 		Name: "trades_dropped_classified_total",
 		Help: "Trades LOST locally with the reason, symbol and real connection partition, for every venue. Its delta sums to the venue's legacy aggregate; a drop without a location is unmeasured.",
-	}, []string{labelExchange, labelMarketType, labelSymbol, "partition", labelReason})
+	}, []string{labelExchange, labelMarketType, labelSymbol, labelPartition, labelReason})
 	tradesIngested := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespaceGowhale, Subsystem: subsystemBinanceSDK,
 		Name: "trades_ingested_total",
@@ -258,7 +261,7 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 	klinePartitionFrames := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "kline_feed_partition_frames_total",
 		Help: "Candle frames accepted per connection. A partition whose series stays flat while its peers advance is the silent socket.",
-	}, []string{labelExchange, labelMarketType, "partition"})
+	}, []string{labelExchange, labelMarketType, labelPartition})
 	klineRoute := prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "kline_feed_route",
 		Help: "Stream-class route the feed dialled. An unrouted futures connection receives only public-class streams and zero klines.",
@@ -269,29 +272,29 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		Name:    "kline_handler_duration_seconds",
 		Help:    "Data-handler duration per kline partition. High pong RTT paired with high handler duration names read-loop saturation, not the venue.",
 		Buckets: []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
-	}, []string{labelExchange, labelMarketType, "partition"})
+	}, []string{labelExchange, labelMarketType, labelPartition})
 	klinePongRTT := prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "kline_pong_rtt_seconds",
 		Help:    "Round trip from sending a client ping to processing its pong, per kline partition.",
 		Buckets: []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
-	}, []string{labelExchange, labelMarketType, "partition"})
+	}, []string{labelExchange, labelMarketType, labelPartition})
 	klinePongProcessingDelay := prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "kline_pong_processing_delay_seconds",
 		Help:    "Read-loop lag observed when a pong was processed: longest data-handler slice overlapping the outstanding ping, per kline partition.",
 		Buckets: []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
-	}, []string{labelExchange, labelMarketType, "partition"})
+	}, []string{labelExchange, labelMarketType, labelPartition})
 	klinePingOutstanding := prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "kline_ping_outstanding",
 		Help: "1 while a client ping is awaiting its pong on a kline partition, else 0.",
-	}, []string{labelExchange, labelMarketType, "partition"})
+	}, []string{labelExchange, labelMarketType, labelPartition})
 	klinePartitionRestart := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "kline_partition_restart_total",
 		Help: "Kline partition restart attempts by partition and bounded cause (classified close cause, silence, or fleet_restart).",
-	}, []string{labelExchange, labelMarketType, "partition", "cause"})
+	}, []string{labelExchange, labelMarketType, labelPartition, labelCause})
 	klinePartitionRedialFailure := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "kline_partition_redial_failure_total",
 		Help: "Failed kline partition redials by partition and bounded cause (edge_banned, deadline_exceeded, canceled, dial_failed).",
-	}, []string{labelExchange, labelMarketType, "partition", "cause"})
+	}, []string{labelExchange, labelMarketType, labelPartition, labelCause})
 
 	p.binance = binancesdk.Metrics{
 		GoroutinesTotal:        func(ex, mt string, n float64) { goroutinesTotal.WithLabelValues(ex, mt).Set(n) },
@@ -706,7 +709,7 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		Namespace: namespaceGowhale, Subsystem: subsystemDerivatives,
 		Name: "funding_interval_comparison_total",
 		Help: "Comparisons between the MEASURED settlement spacing and the interval the exchange DECLARES: agree, diverge, no_measurement, no_metadata.",
-	}, []string{labelExchange, "result"})
+	}, []string{labelExchange, labelResult})
 	fundingIntervalMeasurement := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespaceGowhale, Subsystem: subsystemDerivatives,
 		Name: "funding_interval_measurement_total",
@@ -857,9 +860,9 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		PreregisterMissing:  func(ex, mt string) { tradesMissing.WithLabelValues(ex, mt) },
 		PreregisterAdmitted: func(ex, mt string) { admittedVolume.WithLabelValues(ex, mt) },
 		ForgetAdmitted:      func(ex, mt string) { admittedVolume.DeleteLabelValues(ex, mt) },
-		SetTradesBuffer: func(ex, mt, symbol string, current, max, capacity int, lastDrainAgeSeconds float64) {
+		SetTradesBuffer: func(ex, mt, symbol string, current, maxFill, capacity int, lastDrainAgeSeconds float64) {
 			tradesBufferFill.WithLabelValues(ex, mt, symbol).Set(float64(current))
-			tradesBufferMaxFill.WithLabelValues(ex, mt, symbol).Set(float64(max))
+			tradesBufferMaxFill.WithLabelValues(ex, mt, symbol).Set(float64(maxFill))
 			tradesBufferCapacity.WithLabelValues(ex, mt, symbol).Set(float64(capacity))
 			tradesBufferLastDrainAge.WithLabelValues(ex, mt, symbol).Set(lastDrainAgeSeconds)
 		},
@@ -891,7 +894,7 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 	validationTotal := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "gap_recovery_validation_total",
 		Help: "Total number of gap-recovery validation attempts.",
-	}, []string{labelExchange, labelMarketType, "result"})
+	}, []string{labelExchange, labelMarketType, labelResult})
 	validationFailed := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "gap_recovery_validation_failed",
 		Help: "Gap-recovery VALIDATIONS that detected remaining gaps — one per failed validation, independent of hole size. For the size, see gap_recovery_missing_buckets.",
@@ -930,7 +933,7 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 	targetedValidation := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "gap_recovery_targeted_validation_total",
 		Help: "Targeted-repair validation outcomes by closed reason enum. No bucket/symbol label keeps cardinality bounded.",
-	}, []string{"result"})
+	}, []string{labelResult})
 	gapRecoveryTerminal := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "gap_recovery_terminal_total",
 		Help: "Gap-recovery repairs that reached a terminal state, by reason (max_attempts, confirmed_empty).",

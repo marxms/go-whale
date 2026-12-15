@@ -1,22 +1,20 @@
 package trade
 
-import "github.com/marxms/go-whale/internal/market"
-
 // DropReason is the CLOSED set of ways a trade can be lost locally, before it
 // reaches candle aggregation. It is a named type so a new path cannot invent a
 // free-form reason that no dashboard, alert or test knows about.
 type DropReason string
 
 const (
-	// DropBufferOverflow: the per-symbol buffer refused the trade at capacity.
+	// DropBufferOverflow means the per-symbol buffer refused the trade at capacity.
 	DropBufferOverflow DropReason = "BUFFER_OVERFLOW"
-	// DropMalformedFrame: the venue frame could not be decoded.
+	// DropMalformedFrame means the venue frame could not be decoded.
 	DropMalformedFrame DropReason = "MALFORMED_FRAME"
-	// DropNilTrade: the decoded frame had no usable trade (missing price/size/id).
+	// DropNilTrade means the decoded frame had no usable trade (missing price/size/id).
 	DropNilTrade DropReason = "NIL_TRADE"
-	// DropPanic: the callback recovered from a panic.
+	// DropPanic means the callback recovered from a panic.
 	DropPanic DropReason = "PANIC"
-	// DropCleanupDiscard: a disconnect cleanup discarded a buffered trade.
+	// DropCleanupDiscard means a disconnect cleanup discarded a buffered trade.
 	DropCleanupDiscard DropReason = "CLEANUP_DISCARD"
 )
 
@@ -49,7 +47,7 @@ func (r DropReason) Valid() bool {
 type DropEvent struct {
 	Reason     DropReason
 	Exchange   string
-	MarketType market.MarketType
+	MarketType string
 	Symbol     string
 	Partition  int
 }

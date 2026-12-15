@@ -32,9 +32,11 @@ import (
 //
 // The cause set is bounded (a handful of close codes + a fixed list), keeping the
 // metric label cardinality low. Pure function — unit-tested in isolation.
+const disconnectCauseNone = "none"
+
 func classifyDisconnect(err error) string {
 	if err == nil {
-		return "none"
+		return disconnectCauseNone
 	}
 	// Our own heartbeat is the most specific signal: the peer stopped answering OUR ping,
 	// which is different from a generic idle timeout or a close frame.

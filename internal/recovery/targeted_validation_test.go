@@ -27,7 +27,7 @@ func TestClassifyTargetedValidationClosedEnum(t *testing.T) {
 		{"values_mismatch", nil, true, false, false, false, false, false, 1, TargetValidationValuesMismatch},
 		{"stored_missing", nil, true, false, false, false, false, false, 0, TargetValidationStoredMissing},
 		{"no_fetched_target beats stored_missing", nil, false, false, false, false, false, false, 0, TargetValidationNoFetchedTarget},
-		{"query_error beats stored_missing", assertErr{}, true, true, false, false, false, false, 0, TargetValidationQueryError},
+		{"query_error beats stored_missing", assertError{}, true, true, false, false, false, false, 0, TargetValidationQueryError},
 		{"write_failed beats stored_missing", nil, true, true, true, false, false, false, 0, TargetValidationWriteFailed},
 		{"bucket_open beats stored_missing", nil, true, false, false, false, true, false, 0, TargetValidationBucketOpen},
 		{"confirmed_empty", nil, false, false, false, true, false, true, 0, TargetValidationConfirmedEmpty},
@@ -44,9 +44,9 @@ func TestClassifyTargetedValidationClosedEnum(t *testing.T) {
 	}
 }
 
-type assertErr struct{}
+type assertError struct{}
 
-func (assertErr) Error() string { return "query failed" }
+func (assertError) Error() string { return "query failed" }
 
 // Float64 decimal->binary representation noise must match; a genuine mismatch must still fail on
 // the same field and report the divergent values.

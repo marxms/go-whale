@@ -489,7 +489,7 @@ func (p *klinePartition) recordClose(ws *binancews.Connection) {
 	if term := ws.TerminalError(); term != nil {
 		cause = classifyDisconnect(term)
 	}
-	if cause == "" || cause == "none" {
+	if cause == "" || cause == disconnectCauseNone {
 		cause = evidence.Initiator
 	}
 	nowMs := time.Now().UnixMilli()
@@ -500,7 +500,7 @@ func (p *klinePartition) recordClose(ws *binancews.Connection) {
 	p.lastCloseStreams = evidence.Streams
 	p.lastCloseSisterAgeMs = evidence.SisterLastFrameAge.Milliseconds()
 	p.lastCloseAtMs = nowMs
-	if p.firstCause == "" && cause != "" && cause != "none" {
+	if p.firstCause == "" && cause != "" && cause != disconnectCauseNone {
 		p.firstCause = cause
 		p.firstCauseAtMs = nowMs
 	}

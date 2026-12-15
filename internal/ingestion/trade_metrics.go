@@ -32,7 +32,7 @@ type Metrics struct {
 	// TradesBuffer* publish the per-symbol buffer snapshot sampled every 500 ms.
 	// DeleteTradesBuffer removes the series when a symbol is unsubscribed or
 	// repartitioned; a stale series reads as a live buffer forever.
-	SetTradesBuffer    func(exchange, marketType, symbol string, current, max, capacity int, lastDrainAgeSeconds float64)
+	SetTradesBuffer    func(exchange, marketType, symbol string, current, maxFill, capacity int, lastDrainAgeSeconds float64)
 	DeleteTradesBuffer func(exchange, marketType, symbol string)
 
 	// Worker utilization: time spent draining a symbol and the queue/in-flight

@@ -28,7 +28,7 @@ func TestSpotDropEventsFiveReasonsMatchLegacyAggregate(t *testing.T) {
 		if event.Reason != want {
 			t.Fatalf("evento %d: reason=%q, want %q", index, event.Reason, want)
 		}
-		if event.Exchange != "binance" || event.MarketType != market.Spot {
+		if event.Exchange != "binance" || event.MarketType != string(market.Spot) {
 			t.Fatalf("evento %d: venue=%q market=%q", index, event.Exchange, event.MarketType)
 		}
 		if event.Symbol != "BTC/USDT" || event.Partition != 11 {
@@ -64,7 +64,7 @@ func TestSpotCallbackRoutesDropsWithRealPartition(t *testing.T) {
 	}
 	for index, reason := range want {
 		event := sink.classified[index]
-		if event.Reason != reason || event.MarketType != market.Spot {
+		if event.Reason != reason || event.MarketType != string(market.Spot) {
 			t.Fatalf("evento %d: reason=%q market=%q, want %q/spot", index, event.Reason, event.MarketType, reason)
 		}
 		if event.Partition != 4 || event.Symbol != "BTC/USDT" {

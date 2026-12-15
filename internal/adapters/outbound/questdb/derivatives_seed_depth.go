@@ -37,30 +37,7 @@ func (q *Store) LatestDerivativesBySymbol(
 	ctx context.Context,
 	source, exchange, marketType, timeframe string,
 ) (map[string]time.Time, error) {
-	rows, err := q.pgPool.Query(ctx, derivativesLatestBySymbolQuery, source, exchange, marketType, timeframe)
-	if err != nil {
-		q.errCount.Add(1)
-		return nil, fmt.Errorf("questdb durable latest of %q: %w", timeframe, err)
-	}
-	defer rows.Close()
-	out := make(map[string]time.Time)
-	for rows.Next() {
-		var symbol string
-		var latest *time.Time
-		if err := rows.Scan(&symbol, &latest); err != nil {
-			q.errCount.Add(1)
-			return nil, fmt.Errorf("questdb durable latest of %q: scan: %w", timeframe, err)
-		}
-		if latest == nil {
-			continue
-		}
-		out[symbol] = latest.UTC()
-	}
-	if err := rows.Err(); err != nil {
-		q.errCount.Add(1)
-		return nil, fmt.Errorf("questdb durable latest of %q: iteration: %w", timeframe, err)
-	}
-	return out, nil
+	return q.derivativesInstantBySymbol(ctx, derivativesLatestBySymbolQuery, "latest", source, exchange, marketType, timeframe)
 }
 
 // OldestDerivativesBySymbol returns, per symbol, the oldest instant the durable table holds
@@ -72,29 +49,37 @@ func (q *Store) OldestDerivativesBySymbol(
 	ctx context.Context,
 	source, exchange, marketType, timeframe string,
 ) (map[string]time.Time, error) {
-	rows, err := q.pgPool.Query(ctx, derivativesOldestBySymbolQuery, source, exchange, marketType, timeframe)
+	return q.derivativesInstantBySymbol(ctx, derivativesOldestBySymbolQuery, "depth", source, exchange, marketType, timeframe)
+}
+
+// derivativesInstantBySymbol runs one bounded per-symbol timestamp query and returns each
+// symbol's instant. A nil aggregate is omitted so absence stays absence.
+func (q *Store) derivativesInstantBySymbol(
+	ctx context.Context,
+	query, operation, source, exchange, marketType, timeframe string,
+) (map[string]time.Time, error) {
+	rows, err := q.pgPool.Query(ctx, query, source, exchange, marketType, timeframe)
 	if err != nil {
 		q.errCount.Add(1)
-		return nil, fmt.Errorf("questdb durable depth of %q: %w", timeframe, err)
+		return nil, fmt.Errorf("questdb durable %s of %q: %w", operation, timeframe, err)
 	}
 	defer rows.Close()
-
 	out := make(map[string]time.Time)
 	for rows.Next() {
 		var symbol string
-		var oldest *time.Time
-		if err := rows.Scan(&symbol, &oldest); err != nil {
+		var instant *time.Time
+		if err := rows.Scan(&symbol, &instant); err != nil {
 			q.errCount.Add(1)
-			return nil, fmt.Errorf("questdb durable depth of %q: scan: %w", timeframe, err)
+			return nil, fmt.Errorf("questdb durable %s of %q: scan: %w", operation, timeframe, err)
 		}
-		if oldest == nil {
+		if instant == nil {
 			continue
 		}
-		out[symbol] = oldest.UTC()
+		out[symbol] = instant.UTC()
 	}
 	if err := rows.Err(); err != nil {
 		q.errCount.Add(1)
-		return nil, fmt.Errorf("questdb durable depth of %q: iteration: %w", timeframe, err)
+		return nil, fmt.Errorf("questdb durable %s of %q: iteration: %w", operation, timeframe, err)
 	}
 	return out, nil
 }

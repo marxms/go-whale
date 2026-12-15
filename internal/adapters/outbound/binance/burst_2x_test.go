@@ -88,7 +88,7 @@ func TestBurst2xFromMeasuredPeakHasNoLocalDrops(t *testing.T) {
 	if len(sink.classified) != 0 {
 		t.Fatalf("drops classificados no burst: %+v", sink.classified)
 	}
-	if got := client.tradesIn.Load(); got != uint64(fixture.BurstTrades) {
+	if got := client.tradesIn.Load(); got != uint64(fixture.BurstTrades) { //nolint:gosec // G115: fixture.BurstTrades is validated positive above and bounded by the fixture.
 		t.Fatalf("tradesIn=%d, want %d", got, fixture.BurstTrades)
 	}
 

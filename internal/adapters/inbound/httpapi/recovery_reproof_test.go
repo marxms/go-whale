@@ -338,18 +338,19 @@ func TestRecoveryReproofInlineBudgetDenied(t *testing.T) {
 	assertReproofAudit(t, sink, "budget_denied")
 }
 
-// TestRecoveryReproofInlineTimeout bounds the inline proof: a server-side deadline answers 504.
+// TestRecoveryReproofInlineTimeout bounds the inline proof: an expired request deadline answers 504.
 func TestRecoveryReproofInlineTimeout(t *testing.T) {
-	previous := reproofInlineTimeout
-	reproofInlineTimeout = 20 * time.Millisecond
-	t.Cleanup(func() { reproofInlineTimeout = previous })
-
 	log, sink := logger.NewCapture(logger.LevelInfo)
 	ce := &reproofEngineFake{retained: true}
 	inline := &reproofInlineFake{block: true}
 	h := reproofInlineRouter(log, ce, inline)
 
-	rec := reproofPost(t, h, reproofInlineBody)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/recovery/reproof", strings.NewReader(reproofInlineBody))
+	req.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusGatewayTimeout {
 		t.Fatalf("status = %d, want 504: %s", rec.Code, rec.Body.String())
 	}

@@ -753,16 +753,16 @@ func (a *Aggregator) Evaluate() Report {
 	var membershipCensus *MembershipCensus
 	if a.probes.MembershipCensus != nil {
 		if census, configured := a.probes.MembershipCensus(); configured {
-			copy := census
-			membershipCensus = &copy
+			censusCopy := census
+			membershipCensus = &censusCopy
 		}
 	}
 
 	var coldHealth *ColdHealthDetail
 	if a.probes.ColdHealth != nil {
 		if detail, configured := a.probes.ColdHealth(); configured {
-			copy := detail
-			coldHealth = &copy
+			detailCopy := detail
+			coldHealth = &detailCopy
 		}
 	}
 

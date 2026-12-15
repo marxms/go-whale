@@ -19,9 +19,12 @@ import (
 // anything larger is a mistake or an attack.
 const recoveryReproofMaxBodyBytes = 4096
 
+const recoveryReproofNotWired = "recovery reproof is not wired"
+
 // reproofInlineTimeout bounds the inline proof BELOW the HTTP server's 15 s write timeout, so the
-// operator receives the 504 instead of a dropped connection. A variable so tests can shorten it.
-var reproofInlineTimeout = 12 * time.Second
+// operator receives the 504 instead of a dropped connection. A caller with an earlier request
+// deadline gets that earlier bound.
+const reproofInlineTimeout = 12 * time.Second
 
 // ReproofEngine is the engine admission and outcome check for an operator re-proof: the ring must
 // still retain the exact bucket, and its mark says whether the two inline reads cleared it.
@@ -130,20 +133,20 @@ func (h *Handler) PostRecoveryReproof(w http.ResponseWriter, r *http.Request) {
 
 	if h.reproofEngine == nil {
 		writeJSON(h.log, w, http.StatusServiceUnavailable, map[string]string{
-			responseKeyError: "recovery reproof is not wired",
+			responseKeyError: recoveryReproofNotWired,
 		})
 		return
 	}
 	if req.Wait {
 		if h.reproofInline == nil {
 			writeJSON(h.log, w, http.StatusServiceUnavailable, map[string]string{
-				responseKeyError: "recovery reproof is not wired",
+				responseKeyError: recoveryReproofNotWired,
 			})
 			return
 		}
 	} else if h.reproofEnqueuer == nil {
 		writeJSON(h.log, w, http.StatusServiceUnavailable, map[string]string{
-			responseKeyError: "recovery reproof is not wired",
+			responseKeyError: recoveryReproofNotWired,
 		})
 		return
 	}

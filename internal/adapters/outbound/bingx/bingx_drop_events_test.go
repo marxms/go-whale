@@ -30,7 +30,7 @@ func (d *bingxDropCapture) metrics() Metrics {
 			d.events = append(d.events, trade.DropEvent{
 				Reason:     trade.DropReason(reason),
 				Exchange:   exchange,
-				MarketType: market.MarketType(marketType),
+				MarketType: marketType,
 				Symbol:     symbol,
 				Partition:  partition,
 			})
@@ -84,7 +84,7 @@ func TestBingXCleanupCountsEveryDiscardWithPoolPartition(t *testing.T) {
 			if event.Reason != trade.DropCleanupDiscard {
 				t.Fatalf("run %d: reason=%q, want CLEANUP_DISCARD", run, event.Reason)
 			}
-			if event.Exchange != "bingx" || event.MarketType != market.Future {
+			if event.Exchange != "bingx" || event.MarketType != string(market.Future) {
 				t.Fatalf("run %d: venue=%q market=%q, want bingx/future", run, event.Exchange, event.MarketType)
 			}
 			if event.Partition != 2 {
@@ -145,7 +145,7 @@ func TestBingXMalformedAndOverflowUseRecordDrop(t *testing.T) {
 	reasons := map[trade.DropReason]int{}
 	for _, event := range capture.events {
 		reasons[event.Reason]++
-		if event.Exchange != "bingx" || event.MarketType != market.Future || event.Partition != 3 {
+		if event.Exchange != "bingx" || event.MarketType != string(market.Future) || event.Partition != 3 {
 			t.Fatalf("location: %+v, want bingx/future/3", event)
 		}
 		if event.Symbol != "BTC/USDT" && event.Symbol != "ETH/USDT" {

@@ -60,8 +60,8 @@ func (ce *CandleEngine) ApplyRepair(exchange, marketType, symbol, tf string, c c
 	confirmFn = ce.onRepairConfirm
 	authoritative := candle.IsAuthoritativeClosedTotal(c, tfMs, now)
 
-	switch {
-	case c.Timestamp == latest.Timestamp:
+	switch c.Timestamp {
+	case latest.Timestamp:
 		// The open bucket follows SeedCurrentBucketCandle exactly, and is not a revision target:
 		// that method already publishes it through the tier's snapshot, and a same-bucket REST
 		// total is not a correction of an already-closed bucket.

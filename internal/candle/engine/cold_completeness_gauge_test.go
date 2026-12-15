@@ -30,8 +30,8 @@ func TestColdCompleteness_GaugeExcludesConfirmedEmpty(t *testing.T) {
 	m.SetGapEnqueuer(enq)
 	var missing, withGaps float64 = -1, -1
 	m.SetMetrics(Metrics{
-		ColdMissingBuckets:  func(_, _, tf string, v float64) { missing = v },
-		ColdSymbolsWithGaps: func(_, _, tf string, v float64) { withGaps = v },
+		ColdMissingBuckets:  func(_, _, _ string, v float64) { missing = v },
+		ColdSymbolsWithGaps: func(_, _, _ string, v float64) { withGaps = v },
 	})
 	m.now = func() time.Time { return time.Date(2026, 12, 10, 16, 0, 0, 0, time.UTC) }
 

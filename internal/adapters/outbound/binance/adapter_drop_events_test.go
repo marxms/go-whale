@@ -27,7 +27,7 @@ func (d *dropCapture) metrics() Metrics {
 			d.classified = append(d.classified, trade.DropEvent{
 				Reason:     trade.DropReason(reason),
 				Exchange:   exchange,
-				MarketType: market.MarketType(marketType),
+				MarketType: marketType,
 				Symbol:     symbol,
 				Partition:  partition,
 			})
@@ -58,7 +58,7 @@ func TestDropEventsFiveReasonsMatchLegacyAggregate(t *testing.T) {
 		if event.Reason != want || !event.Reason.Valid() {
 			t.Fatalf("evento %d: reason=%q, want %q", index, event.Reason, want)
 		}
-		if event.Exchange != "binance" || event.MarketType != market.Future {
+		if event.Exchange != "binance" || event.MarketType != string(market.Future) {
 			t.Fatalf("evento %d: venue=%q market=%q", index, event.Exchange, event.MarketType)
 		}
 		if event.Symbol != "BTC/USDT" || event.Partition != 7 {
