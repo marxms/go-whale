@@ -67,6 +67,12 @@ show a slow Redis before it costs data; `hot_writer_dropped_total`,
 flushes (the batch is requeued) and same-bar replacements. `cold_pending_depth` is
 the CUMULATIVE count of cold refusals per exchange/market since process start — the
 bars are marked (`cold:pending:*`, 24 h TTL) and repaired; it is not a live depth.
+Additive diagnostics: `membership_census` compares subscriptions, attached kline
+partitions and muted symbols without changing the verdict; `cold_health` reports
+last commit/enqueue/fence ages plus pending, quarantined and blocked phase when a
+cold tier is wired; partition rows also carry `redials`, `last_close_age_ms`,
+`first_cause`, `handler_p99_bucket_ms` and `pong_rtt_p99_ms`. A frozen served
+timeframe marks the `timeframe_freshness` component `degraded` (never 503).
 
 The fleet-liveness gate uses the per-symbol persisted candle on the fastest
 timeframe and reports a scope unhealthy when more than 20% of its **monitored**
@@ -84,18 +90,18 @@ is idempotent; a second signal is not required.
 
 ## WebSocket edge
 
-The WS edge is opt-in. It mounts only when both
-`GOWHALE_REALTIME_WS_TICKET_SECRET` and `GOWHALE_REALTIME_WS_MINT_TOKEN` are set
+The WS edge is opt-in. It mounts when `GOWHALE_REALTIME_WS_TICKET_SECRET` is set
 to at least 32 random bytes, and `GOWHALE_REALTIME_WS_ALLOWED_ORIGINS` lists the
-browser origins. The authenticating gateway must verify the user and inject
-`X-Gowhale-Mint-Token` on `/api/ws-ticket`; the mint endpoint is not a user-auth
-boundary by itself. Tickets are short-lived and the response carries
-`Cache-Control: no-store`. Connections and subscriptions are capped by
-`GOWHALE_REALTIME_WS_MAX_CONNECTIONS` and
-`GOWHALE_REALTIME_WS_MAX_SCOPES_PER_CONNECTION`; scopes are validated against the
-capability matrix. The WS feed itself is the in-process distribution hub; Redis
-Pub/Sub is a separate producer for external consumers. The example Compose does not
-set the secrets, so its WS routes are absent by design.
+browser origins. `GOWHALE_REALTIME_WS_MINT_TOKEN` is optional: when set, the
+authenticating gateway must verify the user and inject `X-Gowhale-Mint-Token` on
+`/api/ws-ticket`; when absent, `/api/ws-ticket` must stay behind the gateway's JWT
+`auth_request`, because the mint endpoint is not a user-auth boundary by itself.
+Tickets are short-lived and the response carries `Cache-Control: no-store`.
+Connections and subscriptions are capped by `GOWHALE_REALTIME_WS_MAX_CONNECTIONS`
+and `GOWHALE_REALTIME_WS_MAX_SCOPES_PER_CONNECTION`; scopes are validated against
+the capability matrix. The WS feed itself is the in-process distribution hub;
+Redis Pub/Sub is a separate producer for external consumers. The example Compose
+does not set the secrets, so its WS routes are absent by design.
 
 ## `noeviction` boot refusal
 

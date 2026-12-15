@@ -97,6 +97,29 @@ request (`code: batch_too_large` — page instead). The timeframe must be one th
 process models (`code: invalid_timeframe`, the same code as the single-symbol route).
 Each row carries `gapCause` when the bar is marked incomplete.
 
+## Recovery projection and re-proof
+
+`GET /api/recovery/projection?exchange=binance&marketType=future&limit=50` returns a
+bounded, read-only projection of newest-bucket provenance. `exchange` and `marketType`
+are required; `limit` defaults to 50 and clamps to 500. `counts` partitions the
+scope's symbols × timeframes grid into `PROVEN`, `IN_REPAIR`, `UNPROVEN` and
+`NO_DATA`; `cells` lists only sparse exceptions (`UNPROVEN` or pending repair) with
+`symbol`, `timeframe`, `state`, `cause`, `bucket`, `ageMs` and optional
+`nextAttemptAt`/`attempts`/`lastAttemptAt`/`lastFailureCause`. `pendingRepairs`
+counts repairs whose bucket is older than the newest one, and `truncated` reports
+whether `cells` was capped. The route is mounted only when the candle-engine marks
+and recovery repair sources are wired; otherwise it is absent.
+
+`POST /api/recovery/reproof` re-proves one bucket still retained in the engine. The
+JSON body requires `exchange`, `marketType`, `symbol`, `timeframe`, `bucket`
+(timeframe-aligned open time in Unix milliseconds) and `reason`; optional
+`wait: true` runs the two-read proof inline. A queued request answers `202` with
+`state` (`enqueued` or `dropped`) and `enqueued`. An inline request answers `200`
+with `state` (`cleared` or `diverged`), `cleared`, and the two observed candles
+`first` and `second`. Errors: `400` for an invalid body or unaligned bucket, `409`
+`bucket_not_retained`, `429` `reproof_budget_denied`, `502` `reproof_failed`, `503`
+when re-proof is not wired, and `504` `reproof_timeout`.
+
 ## Health and metrics
 
 - `GET /health`: process status, timeframe checksum and per-component state. The

@@ -171,6 +171,8 @@ See [`docs/configuration.md`](docs/configuration.md) for the full catalogue and
 | `GET` | `/api/batch/timeseries` | one timeframe for many symbols (max 10,000 candles/request) |
 | `GET` | `/api/batch/prices` | latest prices for a symbol set |
 | `GET` | `/api/batch/derivatives-series` | derivatives series for a symbol set |
+| `GET` | `/api/recovery/projection` | sparse provenance marks and pending repairs (when wired) |
+| `POST` | `/api/recovery/reproof` | re-prove one retained bucket, queued or inline |
 | `GET` | `/api/ws-ticket` | short-lived ticket (opt-in; ticket secret required, mint header only when the mint token is configured) |
 | `GET` | `/api/ws` | opt-in WebSocket feed, mounted with the ticket endpoint |
 

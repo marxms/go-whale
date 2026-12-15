@@ -196,8 +196,8 @@ environment surface.
 | Variable | Applies | Meaning |
 | --- | --- | --- |
 | `GOWHALE_REALTIME_CHANNEL_PREFIX` | both paths | Pub/Sub prefix, default `gowhale:realtime` |
-| `GOWHALE_REALTIME_WS_TICKET_SECRET` | both paths | HMAC secret for WS tickets; both WS secrets are required, empty disables the edge unless auth is explicitly disabled |
-| `GOWHALE_REALTIME_WS_MINT_TOKEN` | both paths | server-to-gateway secret for `/api/ws-ticket`; the gateway injects `X-Gowhale-Mint-Token` |
+| `GOWHALE_REALTIME_WS_TICKET_SECRET` | both paths | HMAC secret for WS tickets; required to mount the edge, empty disables it unless auth is explicitly disabled |
+| `GOWHALE_REALTIME_WS_MINT_TOKEN` | both paths | optional server-to-gateway secret for `/api/ws-ticket`; when set, the gateway injects `X-Gowhale-Mint-Token` |
 | `GOWHALE_REALTIME_WS_TICKET_TTL_S` | both paths | ticket lifetime, seconds, default `30` |
 | `GOWHALE_REALTIME_WS_ALLOWED_ORIGINS` | both paths | comma-separated exact origins |
 | `GOWHALE_REALTIME_WS_MAX_CONN_AGE_S` | both paths | maximum session age, seconds, default `3600` |
@@ -205,11 +205,13 @@ environment surface.
 | `GOWHALE_REALTIME_WS_MAX_SCOPES_PER_CONNECTION` | both paths | per-connection subscription cap, default `128` |
 | `GOWHALE_REALTIME_WS_AUTH_DISABLED` | both paths | explicit local-only auth disable, default `false` |
 
-`GOWHALE_REALTIME_WS_TICKET_SECRET` and `GOWHALE_REALTIME_WS_MINT_TOKEN` must each
-be at least 32 random bytes; placeholders are rejected at boot. The mint endpoint is
-not a user-auth boundary: the proxy must authenticate the user and inject the mint
-token. `GOWHALE_REALTIME_WS_AUTH_DISABLED=true` is a development/LAN escape hatch:
-the WebSocket edge mounts without a secret, skips ticket validation and accepts any
+`GOWHALE_REALTIME_WS_TICKET_SECRET`, when set, and the optional
+`GOWHALE_REALTIME_WS_MINT_TOKEN` must each be at least 32 random bytes; placeholders
+are rejected at boot. The mint endpoint is not a user-auth boundary: the proxy must
+authenticate the user and, when the mint token is configured, inject it; without the
+token the endpoint must stay behind the gateway's JWT `auth_request`.
+`GOWHALE_REALTIME_WS_AUTH_DISABLED=true` is a development/LAN escape hatch: the
+WebSocket edge mounts without a secret, skips ticket validation and accepts any
 origin. It is never derived from an empty secret.
 
 ### Coinalyze
