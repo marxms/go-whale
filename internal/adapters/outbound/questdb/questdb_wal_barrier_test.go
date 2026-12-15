@@ -684,24 +684,32 @@ func TestWALBarrier_IsolatedQuestDB823(t *testing.T) {
 	observationsMu.Unlock()
 
 	// A second real pipeline loses its first ACK after the database accepted it.
-	// It must fence, retain its tail and never resend that snapshot or send DAY2.
+	// The WAL answers the ambiguity: the sequencer advanced, the highest row is
+	// applied and reads back matching, so the pipeline confirms DAY1 without
+	// replaying it and advances to its remaining DAYs.
 	dropNextACK.Store(true)
-	uncertainPipeline := NewPipeline(q, 16, time.Hour)
-	uncertainEntries := scriptedEntries()
-	for i := range uncertainEntries {
-		uncertainEntries[i].Candle.Timestamp += base + 3*int64(24*time.Hour/time.Millisecond)
+	secondPipeline := NewPipeline(q, 16, time.Hour)
+	secondEntries := scriptedEntries()
+	for i := range secondEntries {
+		secondEntries[i].Candle.Timestamp += base + 3*int64(24*time.Hour/time.Millisecond)
 	}
-	uncertainPipeline.flushBatches(uncertainEntries)
-	uncertainPipeline.flushBatches(nil)
-	uncertainPipeline.Stop(t.Context())
+	secondPipeline.flushBatches(secondEntries)
+	secondPipeline.flushBatches(nil)
+	secondPipeline.Stop(t.Context())
 	observationsMu.Lock()
 	requestCount = actualRequests
+	observedDays := append([]int64(nil), requestDays...)
 	observationsMu.Unlock()
-	if requestCount != 4 || uncertainPipeline.Stats().BlockedPhase != "" || uncertainPipeline.Stats().Flushed != 0 || uncertainPipeline.Stats().RetryLen != 0 || uncertainPipeline.Stats().Quarantined != 1 || uncertainPipeline.Stats().QuarantineRows != 4 {
-		t.Fatalf("real lost ACK replay/advance: requests=%d stats=%+v", requestCount, uncertainPipeline.Stats())
+	secondStats := secondPipeline.Stats()
+	if requestCount != 6 || secondStats.Blocked || secondStats.BlockedPhase != "" || secondStats.Flushed != 4 || secondStats.RetryLen != 0 || secondStats.Quarantined != 0 || secondStats.QuarantineRows != 0 {
+		t.Fatalf("real lost ACK replay/advance: requests=%d stats=%+v", requestCount, secondStats)
 	}
-	// This external observation demonstrates the uncertain first DAY did persist;
-	// it deliberately does not resolve the pipeline's uncertainty by inference.
+	dayMs := int64(24 * time.Hour / time.Millisecond)
+	wantDays := []int64{base, base + dayMs, base + 2*dayMs, base + 3*dayMs, base + 4*dayMs, base + 5*dayMs}
+	if !reflect.DeepEqual(observedDays, wantDays) {
+		t.Fatalf("request days=%v, want each DAY once in order %v (a repeated DAY is a replay)", observedDays, wantDays)
+	}
+	// This external observation confirms the persisted content outside the pipeline.
 	target, err := q.CaptureApplyTarget(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -712,8 +720,34 @@ func TestWALBarrier_IsolatedQuestDB823(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT count() FROM "+table).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	if count != 4 {
-		t.Fatalf("real ACK-loss content: got%d rows want4 (first DAY only)", count)
+	if count != 6 {
+		t.Fatalf("real ACK-loss content: got%d rows want6 (three DAYs before plus three DAYs after the lost ACK)", count)
 	}
-	t.Logf("QuestDB823 real ACK lost after server204: requests=%d rows=%d phase=%s retained=%d; no replay or DAY2", requestCount, count, uncertainPipeline.Stats().BlockedPhase, uncertainPipeline.Stats().RetryLen)
+	rows, err = pool.Query(ctx, "SELECT cast(timestamp as long), close FROM "+table+" ORDER BY timestamp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedClose = []float64{1, 3, 4, 1, 3, 4}
+	observed = 0
+	for rows.Next() {
+		var timestamp int64
+		var closeValue float64
+		if err := rows.Scan(&timestamp, &closeValue); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		if observed >= len(expectedClose) || timestamp != (base+int64(observed)*dayMs)*1000 || closeValue != expectedClose[observed] {
+			rows.Close()
+			t.Fatalf("persisted row%d after lost ACK=(%d,%v), expected exact timestamp/value sequence", observed, timestamp, closeValue)
+		}
+		observed++
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if observed != 6 {
+		t.Fatalf("persisted identities after lost ACK=%d want6", observed)
+	}
+	t.Logf("QuestDB823 real ACK lost after server204: requests=%d rows=%d stats=%+v; WAL proof confirmed the DAY without replay", requestCount, count, secondStats)
 }
