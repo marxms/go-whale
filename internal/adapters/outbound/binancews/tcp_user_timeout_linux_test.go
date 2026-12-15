@@ -3,6 +3,7 @@
 package binancews
 
 import (
+	"context"
 	"net"
 	"syscall"
 	"testing"
@@ -16,7 +17,8 @@ import (
 func TestSocketDialerAppliesTCPUserTimeoutOnLinux(t *testing.T) {
 	t.Parallel()
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	var listenConfig net.ListenConfig
+	listener, err := listenConfig.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
