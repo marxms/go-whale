@@ -17,7 +17,7 @@ import (
 // endpoint; without the ceiling, a flapping partition would wait indefinitely.
 func TestPartitionReconnectDelayUsesStabilityFloor(t *testing.T) {
 	// A stable socket has NO floor: the delay is jitter only, inside [0, reconnectStableJitter).
-	var stableSeen = map[time.Duration]struct{}{}
+	stableSeen := map[time.Duration]struct{}{}
 	for i := 0; i < 100; i++ {
 		got := partitionReconnectDelay(2*time.Minute, 3)
 		if got < 0 || got > reconnectStableJitter {

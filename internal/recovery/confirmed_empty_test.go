@@ -11,7 +11,7 @@ import (
 // countingRetryScheduler records how many retry chains the worker opens.
 type countingRetryScheduler struct{ scheduled int }
 
-func (s *countingRetryScheduler) Schedule(BackfillRetryJob)          { s.scheduled++ }
+func (s *countingRetryScheduler) Schedule(BackfillRetryJob)           { s.scheduled++ }
 func (s *countingRetryScheduler) SetReenqueue(func(BackfillRetryJob)) {}
 func (s *countingRetryScheduler) Start(context.Context)               {}
 func (s *countingRetryScheduler) Stop()                               {}

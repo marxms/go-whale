@@ -110,9 +110,9 @@ func TestSeedCandlesBatch_NonAuthoritativeRecordKeepsTheMark(t *testing.T) {
 	ts := closed5mBucketTs()
 
 	for _, tc := range []struct {
-		name   string
-		stamp  int64
-		taker  bool
+		name  string
+		stamp int64
+		taker bool
 	}{
 		{name: "taker-less FetchOHLCV", stamp: time.Now().Add(-time.Minute).UnixMilli(), taker: false},
 		{name: "fetch inside the settle grace", stamp: ts + 60_000, taker: true},

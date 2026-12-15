@@ -3,8 +3,9 @@ package prommetrics
 import (
 	"testing"
 
-	"github.com/marxms/go-whale/internal/health"
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/marxms/go-whale/internal/health"
 )
 
 func TestTelemetryAdditionsExposedWithBoundedLabels(t *testing.T) {

@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	logger "github.com/marxms/go-whale/internal/platform/logging"
 	"github.com/marxms/go-whale/internal/market"
+	logger "github.com/marxms/go-whale/internal/platform/logging"
 	"github.com/marxms/go-whale/internal/trade"
 )
 

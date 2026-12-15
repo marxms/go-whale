@@ -56,8 +56,8 @@ type HybridManager struct {
 	wg     sync.WaitGroup
 
 	// Worker pool for processing trades
-	numWorkers   int
-	processQueue chan *HybridClientState
+	numWorkers    int
+	processQueue  chan *HybridClientState
 	inFlightCount atomic.Int64
 
 	// Adaptive polling configuration

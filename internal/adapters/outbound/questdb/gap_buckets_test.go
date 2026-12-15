@@ -10,7 +10,7 @@ import (
 
 func gapBucketWireFields() []pgproto3.FieldDescription {
 	return []pgproto3.FieldDescription{
-		{Name: []byte("symbol"), DataTypeOID: 25, DataTypeSize: -1}, // text
+		{Name: []byte("symbol"), DataTypeOID: 25, DataTypeSize: -1},  // text
 		{Name: []byte("gap_from"), DataTypeOID: 20, DataTypeSize: 8}, // int8 (microseconds)
 		{Name: []byte("next_ts"), DataTypeOID: 20, DataTypeSize: 8},
 	}

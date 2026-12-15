@@ -174,19 +174,19 @@ func NewBingXClient(config ClientConfig, logs ...*slog.Logger) *BingXClient {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	client := &BingXClient{
-		config:           config,
-		log:              logger.OrDiscard(logs...),
-		tradeBufferSize:  bufSize,
+		config:               config,
+		log:                  logger.OrDiscard(logs...),
+		tradeBufferSize:      bufSize,
 		tradeBuffers:         make(map[string][]trade.Trade),
 		tradeBufferMax:       make(map[string]int),
 		tradeBufferLastDrain: make(map[string]time.Time),
 		subscriptions:        make(map[string]bool),
-		ctx:              ctx,
-		cancel:           cancel,
-		reconnectDelay:   InitialReconnectDelay,
-		recoveryCallback: config.RecoveryCallback,
-		gapRecovery:      config.GapRecovery,
-		netdiag:          netdiag.New(),
+		ctx:                  ctx,
+		cancel:               cancel,
+		reconnectDelay:       InitialReconnectDelay,
+		recoveryCallback:     config.RecoveryCallback,
+		gapRecovery:          config.GapRecovery,
+		netdiag:              netdiag.New(),
 	}
 
 	return client

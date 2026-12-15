@@ -34,10 +34,10 @@ func TestTradeBufferMetricsExposeFillCapAndDrainAge(t *testing.T) {
 	provider.Ingestion().SetTradesBuffer("binance", "future", "BTC/USDT", 7, 9, 10, 2.5)
 
 	for name, want := range map[string]float64{
-		"gowhale_stream_trades_buffer_fill":                    7,
-		"gowhale_stream_trades_buffer_max_fill":                9,
-		"gowhale_stream_trades_buffer_capacity":                10,
-		"gowhale_stream_trades_buffer_last_drain_age_seconds":  2.5,
+		"gowhale_stream_trades_buffer_fill":                   7,
+		"gowhale_stream_trades_buffer_max_fill":               9,
+		"gowhale_stream_trades_buffer_capacity":               10,
+		"gowhale_stream_trades_buffer_last_drain_age_seconds": 2.5,
 	} {
 		got, ok := gaugeValue(t, registry, name)
 		if !ok {

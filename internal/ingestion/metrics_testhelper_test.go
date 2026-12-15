@@ -5,13 +5,13 @@ import "github.com/marxms/go-whale/internal/candle"
 // testMetrics is an in-memory implementation of the ingestion Metrics port, so tests read
 // their own state instead of package-level Prometheus vectors.
 type testMetrics struct {
-	discarded     map[string]float64
-	missing       map[string]float64
-	missingTail   map[string]float64
-	admitted      map[string]float64
-	preregDiscard map[string]bool
-	preregMissing map[string]bool
-	preregAdmitt  map[string]bool
+	discarded      map[string]float64
+	missing        map[string]float64
+	missingTail    map[string]float64
+	admitted       map[string]float64
+	preregDiscard  map[string]bool
+	preregMissing  map[string]bool
+	preregAdmitt   map[string]bool
 	admittedGone   map[string]bool
 	workerBusy     float64
 	workerQueue    int

@@ -321,10 +321,10 @@ func (p *BingXConnectionPool) countSymbolsInConnection(connIndex int) int {
 // the inner BingXClient implements MUST also be reachable through the pool. Without these
 // the loss is silent — a consumer's type assertion just returns ok=false.
 var (
-	_ StreamingClient = (*BingXConnectionPool)(nil)
+	_ StreamingClient  = (*BingXConnectionPool)(nil)
 	_ BufferFillAware  = (*BingXConnectionPool)(nil)
 	_ BufferStatsAware = (*BingXConnectionPool)(nil)
-	_ StatsProvider   = (*BingXConnectionPool)(nil)
+	_ StatsProvider    = (*BingXConnectionPool)(nil)
 )
 
 // GetBufferFillRatio forwards to the connection that owns the symbol.

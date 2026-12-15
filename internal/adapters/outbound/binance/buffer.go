@@ -10,12 +10,12 @@ import (
 
 // TradeBuffer holds trades for a single symbol with cooperative flush.
 type TradeBuffer struct {
-	symbol  string
-	trades  []trade.Trade
-	cap     int
-	mu      sync.Mutex
-	lastAdd time.Time
-	maxLen  int
+	symbol    string
+	trades    []trade.Trade
+	cap       int
+	mu        sync.Mutex
+	lastAdd   time.Time
+	maxLen    int
 	lastDrain time.Time
 }
 
