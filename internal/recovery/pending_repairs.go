@@ -98,6 +98,7 @@ func (m *Manager) PendingRepairs(exchangeID, marketType string, limit int) Pendi
 			State:            PendingRepairDelayed,
 			NextAttemptAt:    delayed.at,
 			Attempts:         job.RetryAttempt,
+			LastAttemptAt:    job.LastAttemptAt,
 			LastFailureCause: job.LastFailureCause,
 		})
 	}

@@ -22,6 +22,8 @@ type SeedFoldStats struct {
 	// Lowered counts buckets an authoritative record moved downward; it is reported separately
 	// because only the operator can tell an over-count from a short record.
 	Lowered int
+	// Cleared counts stored buckets whose HasGap mark the union cleared.
+	Cleared int
 	// Unsorted records that the batch violated its documented oldest-first order.
 	Unsorted bool
 	// BufferLen is the depth the buffer ended at.
@@ -45,7 +47,11 @@ func MergeBatchIntoBuffer(buf *RingBuffer[Candle], batch []Candle, tfMs, now int
 			// the old candle keeps no origin.
 			stored.Source = ""
 		}
-		return UnionSeedInto(stored, incoming, tfMs, now)
+		merged := UnionSeedInto(stored, incoming, tfMs, now)
+		if stored.HasGap && !merged.HasGap {
+			stats.Cleared++
+		}
+		return merged
 	}
 	if len(batch) == 0 {
 		return stats

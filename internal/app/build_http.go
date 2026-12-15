@@ -89,6 +89,15 @@ func (a *App) buildHTTP(cfg config.Config, tfReg *candle.TimeframeRegistry, metr
 					}
 					detail.LastEnqueueAgeSeconds = &secs
 				}
+				if last := pipeline.LastFenceAt(); !last.IsZero() {
+					at := last.UnixMilli()
+					detail.LastFenceAtMs = &at
+					secs := int64(time.Since(last) / time.Second)
+					if secs < 0 {
+						secs = 0
+					}
+					detail.LastFenceAgeSeconds = &secs
+				}
 			}
 			return detail, true
 		})

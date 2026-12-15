@@ -61,6 +61,9 @@ const (
 	// budgetWarnWindow is the per-identity interval for the deferral WARN; repeats go to Debug.
 	// The metric still counts every deferral.
 	budgetWarnWindow = time.Minute
+	// validationWarnWindow is the per-symbol/flow interval for the targeted-validation WARN;
+	// repeats go to Debug while the counter and projection still record every failure.
+	validationWarnWindow = time.Minute
 	// budgetWarnCap bounds the rate-limit state. At the cap, expired entries are pruned; if none
 	// expired the map is cleared (an extra WARN is harmless, an unbounded map is not).
 	budgetWarnCap = 4096
@@ -107,6 +110,12 @@ type Manager struct {
 	// defer the same identity many times per second; the metric counts them all, the log must not.
 	budgetWarnMu   sync.Mutex
 	budgetWarnedAt map[string]time.Time
+
+	// validationWarnMu guards the per-symbol/flow rate limiter for targeted-validation WARNs.
+	// Every failure still increments the counter and updates projection state; repeat WARNs for
+	// the same flow within the window go to Debug.
+	validationWarnMu   sync.Mutex
+	validationWarnedAt map[string]time.Time
 
 	// reproofSettleDelay spaces the two INLINE operator-proof reads. Defaults to
 	// inlineReproofSettleDelay; tests shorten it.
@@ -192,6 +201,7 @@ func (m *Manager) reenqueueRetryJob(rj BackfillRetryJob) {
 		window:           rj.window,
 		Priority:         rj.Priority,
 		LastFailureCause: rj.LastFailureCause,
+		LastAttemptAt:    rj.LastAttemptAt,
 	}
 	if job.window.startMs > 0 {
 		job.DisconnectTime = time.UnixMilli(job.window.startMs)
@@ -962,6 +972,40 @@ func (m *Manager) warnBudgetDeferred(workerID int, exchangeID, marketType, symbo
 		"timeframe", timeframe)
 }
 
+// warnTargetedValidation emits the structured validation-failure record at most once per
+// symbol/flow per validationWarnWindow; repeats stay visible at Debug. The counter and
+// projection are updated independently on every failure.
+func (m *Manager) warnTargetedValidation(flowKey string, attrs ...any) {
+	now := time.Now()
+	m.validationWarnMu.Lock()
+	if m.validationWarnedAt == nil {
+		m.validationWarnedAt = make(map[string]time.Time)
+	}
+	last, seen := m.validationWarnedAt[flowKey]
+	warn := !seen || now.Sub(last) >= validationWarnWindow
+	if warn {
+		if len(m.validationWarnedAt) >= budgetWarnCap {
+			for k, at := range m.validationWarnedAt {
+				if now.Sub(at) >= validationWarnWindow {
+					delete(m.validationWarnedAt, k)
+				}
+			}
+			if len(m.validationWarnedAt) >= budgetWarnCap {
+				clear(m.validationWarnedAt)
+			}
+		}
+		m.validationWarnedAt[flowKey] = now
+	}
+	m.validationWarnMu.Unlock()
+
+	log := logger.OrDiscard(m.log)
+	if warn {
+		log.Warn("gap recovery worker: targeted validation failed", attrs...)
+		return
+	}
+	log.Debug("gap recovery worker: targeted validation failed", attrs...)
+}
+
 // delayedLoop promotes due jobs back into their lane. A 200ms tick bounds the start skew;
 // the settle window is seconds, so the skew is noise.
 func (m *Manager) delayedLoop(ctx context.Context) {
@@ -1049,6 +1093,7 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 	if m.cb.IsOpen(job.ExchangeID + ":" + job.MarketType) {
 		logger.OrDiscard(m.log).Warn("gap recovery worker: circuit open; deferring job",
 			"worker", workerID, "exchange", job.ExchangeID, "market_type", job.MarketType)
+		job.LastFailureCause = "circuit_open"
 		retry("", 0, 0)
 		return
 	}
@@ -1229,6 +1274,7 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 				"symbol", job.Symbol,
 				"timeframe", tf,
 				"error", err)
+			job.LastFailureCause = "filler_failed"
 			retry(tf, sinceMs, fetchLimit)
 			continue
 		}
@@ -1294,6 +1340,7 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 				// A failed admission is NOT retried by the validator: the validator reads the
 				// HOT tier, where the same call may have landed, so a cold-only failure looks
 				// complete. Schedule the retry here, where the failure is known.
+				job.LastFailureCause = string(TargetValidationWriteFailed)
 				retry(tf, sinceMs, fetchLimit)
 			} else {
 				backfilled += len(historicalCandles)
@@ -1394,7 +1441,8 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 						}
 					}
 				}
-				logger.OrDiscard(m.log).Warn("gap recovery worker: targeted validation failed", attrs...)
+				flowKey := job.ExchangeID + ":" + internalMarketType + "|" + internalSymbol + "|" + tf
+				m.warnTargetedValidation(flowKey, attrs...)
 			}
 			if validation == TargetValidationConfirmedEmpty {
 				m.metrics.incTerminal(string(TargetValidationConfirmedEmpty))
@@ -1436,6 +1484,7 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 					"timeframe", tf,
 					"missing", missing)
 				if !writeFailed {
+					job.LastFailureCause = "validation_failed"
 					retry(tf, sinceMs, fetchLimit)
 				}
 			}

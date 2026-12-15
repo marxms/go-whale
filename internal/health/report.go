@@ -241,6 +241,8 @@ type MembershipCensus struct {
 type ColdHealthDetail struct {
 	LastCommitAgeSeconds  *int64 `json:"last_commit_age_seconds,omitempty"`
 	LastEnqueueAgeSeconds *int64 `json:"last_enqueue_age_seconds,omitempty"`
+	LastFenceAtMs         *int64 `json:"last_fence_at_ms,omitempty"`
+	LastFenceAgeSeconds   *int64 `json:"last_fence_age_seconds,omitempty"`
 	PendingDays           int    `json:"pending_days"`
 	QuarantinedDays       int    `json:"quarantined_days"`
 	Blocked               bool   `json:"blocked,omitempty"`

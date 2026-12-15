@@ -313,6 +313,19 @@ func (h *MarketDataHandler) readBatchSymbol(ctx context.Context, exchange, marke
 	return result
 }
 
+// derivativesMetricTimeframe bounds the metric label to the configured timeframe vocabulary.
+// The timeframe is request-supplied and must never become an arbitrary Prometheus label value;
+// empty maps to "unknown" and an unsupported or unregistered value maps to "invalid".
+func (h *MarketDataHandler) derivativesMetricTimeframe(timeframe string) string {
+	if timeframe == "" {
+		return "unknown"
+	}
+	if h.tfReg == nil || !h.tfReg.IsSupported(timeframe) {
+		return "invalid"
+	}
+	return timeframe
+}
+
 // ── Batch API ──────────────────────────────────────────────────────────
 
 // GetBatchDerivativesSeries returns derivatives mini-series for multiple symbols.
@@ -330,8 +343,11 @@ func (h *MarketDataHandler) GetBatchDerivativesSeries(w http.ResponseWriter, r *
 		marketType = h.defaultMarketType
 	}
 	if timeframe == "" {
-		timeframe = h.tfReg.Default()
+		if h.tfReg != nil {
+			timeframe = h.tfReg.Default()
+		}
 	}
+	metricTimeframe := h.derivativesMetricTimeframe(timeframe)
 
 	limit := parseLimit(r, 30)
 
@@ -407,7 +423,7 @@ func (h *MarketDataHandler) GetBatchDerivativesSeries(w http.ResponseWriter, r *
 			if !result.expectedUnavailable {
 				group.expectedOnly = false
 			}
-			h.metrics.incSeriesUnavailable(timeframe, cause)
+			h.metrics.incSeriesUnavailable(metricTimeframe, cause)
 		}
 		if len(snapshots) == 0 {
 			continue

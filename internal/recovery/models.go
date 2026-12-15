@@ -66,9 +66,12 @@ type RecoveryJob struct {
 	// repair that clears an operator's stuck bucket.
 	Priority bool
 
-	// LastFailureCause carries the structured reason a targeted repair last failed validation.
-	// It rides the retry round-trip so the projection can name why a cell is IN_REPAIR.
+	// LastFailureCause carries the structured reason a repair last failed. It rides the retry
+	// round-trip so the projection can name why a cell is IN_REPAIR.
 	LastFailureCause string
+	// LastAttemptAt is when the prior failed attempt was recorded; carried through re-enqueue
+	// and delayed lanes so a waiting retried repair keeps its last-attempt timestamp.
+	LastAttemptAt time.Time
 }
 
 // BackfillRetryJob represents a deferred retry entry.

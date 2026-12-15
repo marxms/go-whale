@@ -104,6 +104,8 @@ type Pipeline struct {
 	// lastEnqueueAt is the last instant a closed candle was offered to this pipeline (ms UTC).
 	// It separates "nothing is being produced" from "writes are stuck" in cold health.
 	lastEnqueueAt atomic.Int64
+	// lastFenceAt is the last instant a DAY fence occurred (ms UTC), exposed by /health.
+	lastFenceAt atomic.Int64
 
 	// metrics is the injected observability port. Zero value = safe no-op.
 	metrics Metrics
@@ -120,6 +122,20 @@ func (p *Pipeline) LastEnqueueAt() time.Time {
 		return time.Time{}
 	}
 	return time.UnixMilli(ms)
+}
+
+// LastFenceAt reports when the pipeline last fenced a DAY; zero means no fence observed.
+func (p *Pipeline) LastFenceAt() time.Time {
+	ms := p.lastFenceAt.Load()
+	if ms <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms)
+}
+
+func (p *Pipeline) recordColdDayFence(phase string, err error) {
+	p.lastFenceAt.Store(time.Now().UnixMilli())
+	p.metrics.incColdDayFence(phase, coldFenceReason(err))
 }
 
 // coldFenceReason maps a DAY-fence error onto the closed reason vocabulary.
@@ -666,7 +682,7 @@ func (p *Pipeline) flushWorkerTurn(entries []candleEntry) bool {
 		p.errors.Add(1)
 		p.retried.Add(int64(len(day.entries)))
 		p.publishPending(phase)
-		p.metrics.incColdDayFence(phase, coldFenceReason(err))
+		p.recordColdDayFence(phase, err)
 		logger.OrDiscard(p.log).Error("questdb pipeline: DAY fenced",
 			"phase", phase,
 			"day", time.UnixMilli(day.entries[0].Candle.Timestamp).UTC().Format("2006-01-02"),
@@ -764,7 +780,7 @@ func (p *Pipeline) flushBatchesWithContext(ctx context.Context, entries []candle
 			p.errors.Add(1)
 			p.retried.Add(int64(len(day.entries)))
 			p.publishPending(phase)
-			p.metrics.incColdDayFence(phase, coldFenceReason(err))
+			p.recordColdDayFence(phase, err)
 			logger.OrDiscard(p.log).Error("questdb pipeline: DAY fenced",
 				"phase", phase,
 				"day", time.UnixMilli(day.entries[0].Candle.Timestamp).UTC().Format("2006-01-02"),

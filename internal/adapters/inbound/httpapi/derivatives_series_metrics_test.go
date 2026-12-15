@@ -80,3 +80,34 @@ type deadlineBatchStore struct{ mockDerivativesStore }
 func (s *deadlineBatchStore) GetSnapshotSeries(context.Context, string, string, string, string, int) ([]*derivatives.DerivativesSnapshot, error) {
 	return nil, context.DeadlineExceeded
 }
+
+func TestDerivativesMetricTimeframeIsBoundedToRegistry(t *testing.T) {
+	h1 := NewMarketDataHandler(nil, nil, nil, "", "", candle.NewTimeframeRegistry([]string{"1d"}))
+	if got := h1.derivativesMetricTimeframe("1d"); got != "1d" {
+		t.Fatalf("supported timeframe = %q, want 1d", got)
+	}
+	if got := h1.derivativesMetricTimeframe("arbitrary-cardinality"); got != "invalid" {
+		t.Fatalf("unsupported timeframe = %q, want invalid", got)
+	}
+	h2 := NewMarketDataHandler(nil, nil, nil, "", "", nil)
+	if got := h2.derivativesMetricTimeframe(""); got != "unknown" {
+		t.Fatalf("empty timeframe = %q, want unknown", got)
+	}
+	if got := h2.derivativesMetricTimeframe("1d"); got != "invalid" {
+		t.Fatalf("timeframe without registry = %q, want invalid", got)
+	}
+
+	var gotLabel string
+	h := NewMarketDataHandler(&deadlineBatchStore{}, &deadlineBatchStore{}, &deadlineBatchStore{},
+		"binance", "future", candle.NewTimeframeRegistry([]string{"1d"})).
+		WithMetrics(MarketDataMetrics{SeriesUnavailableTotal: func(timeframe, _ string) {
+			gotLabel = timeframe
+		}})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		"/api/batch/derivatives-series?timeframe=evil-label&limit=3&symbols=BTC/USDT", nil)
+	rec := httptest.NewRecorder()
+	h.GetBatchDerivativesSeries(rec, req)
+	if rec.Code != http.StatusOK || gotLabel != "invalid" {
+		t.Fatalf("status=%d metric timeframe=%q, want 200 and invalid", rec.Code, gotLabel)
+	}
+}

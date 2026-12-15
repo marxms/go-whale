@@ -356,7 +356,11 @@ func (ts *TieredStore) protectSeedTaker(ctx context.Context, exchange, marketTyp
 		if protected == nil {
 			protected = append([]candle.Candle(nil), merged...)
 		}
-		protected[i] = candle.UnionSeedInto(stored, c, tfMs, now.UnixMilli())
+		union := candle.UnionSeedInto(stored, c, tfMs, now.UnixMilli())
+		if stored.HasGap && !union.HasGap {
+			ts.metrics.incGapMarkCleared("seed_union")
+		}
+		protected[i] = union
 	}
 	if protected == nil {
 		return merged, nil // Confirmed empty/unmeasured history still accepts new buckets.

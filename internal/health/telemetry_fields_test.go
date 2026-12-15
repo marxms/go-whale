@@ -22,9 +22,12 @@ func TestHealthExposesAdditiveMembershipCensusAndColdHealth(t *testing.T) {
 	})
 	commitAge := int64(12)
 	enqueueAge := int64(3)
+	fenceAt := int64(1_790_000_100_000)
+	fenceAge := int64(45)
 	mc.SetColdHealth(func() (health.ColdHealthDetail, bool) {
 		return health.ColdHealthDetail{
 			LastCommitAgeSeconds: &commitAge, LastEnqueueAgeSeconds: &enqueueAge,
+			LastFenceAtMs: &fenceAt, LastFenceAgeSeconds: &fenceAge,
 			PendingDays: 2, QuarantinedDays: 1, Blocked: true, BlockedPhase: "APPLY",
 		}, true
 	})
@@ -46,7 +49,9 @@ func TestHealthExposesAdditiveMembershipCensusAndColdHealth(t *testing.T) {
 		t.Fatalf("membership_census = %+v", payload.MembershipCensus)
 	}
 	if payload.ColdHealth == nil || payload.ColdHealth.LastEnqueueAgeSeconds == nil ||
-		*payload.ColdHealth.LastEnqueueAgeSeconds != 3 || payload.ColdHealth.PendingDays != 2 {
+		*payload.ColdHealth.LastEnqueueAgeSeconds != 3 || payload.ColdHealth.PendingDays != 2 ||
+		payload.ColdHealth.LastFenceAtMs == nil || *payload.ColdHealth.LastFenceAtMs != 1_790_000_100_000 ||
+		payload.ColdHealth.LastFenceAgeSeconds == nil || *payload.ColdHealth.LastFenceAgeSeconds != 45 {
 		t.Fatalf("cold_health = %+v", payload.ColdHealth)
 	}
 	if payload.Partitions != nil {

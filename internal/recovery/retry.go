@@ -29,7 +29,13 @@ type MemoryRetryScheduler struct {
 	log    *slog.Logger
 	// metrics is the observability port (set by Manager.SetMetrics). Zero value is a no-op.
 	metrics Metrics
+	// terminalSeen remembers the last terminal attempt per retry identity so a bulk job that
+	// reports the same attempt for several timeframes counts and logs the terminal transition
+	// once. A normal schedule for an identity clears its marker for a future episode.
+	terminalSeen map[string]int
 }
+
+const retryTerminalSeenCap = 8192
 
 // SetMetrics injects the observability port into the scheduler so terminal transitions are
 // counted even when the expiry happens inside Schedule.
@@ -112,8 +118,19 @@ func (r *MemoryRetryScheduler) Schedule(job BackfillRetryJob) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	key := retryIdentity(job)
 	job.Attempt++
 	if job.Attempt > RetryMaxAttempts {
+		if r.terminalSeen == nil {
+			r.terminalSeen = make(map[string]int)
+		}
+		if r.terminalSeen[key] == job.Attempt {
+			return
+		}
+		if len(r.terminalSeen) >= retryTerminalSeenCap {
+			clear(r.terminalSeen)
+		}
+		r.terminalSeen[key] = job.Attempt
 		reason := "max_attempts"
 		r.metrics.incTerminal(reason)
 		logger.OrDiscard(r.log).Error("gap recovery job exceeded max retry attempts; gap may remain open",
@@ -126,6 +143,7 @@ func (r *MemoryRetryScheduler) Schedule(job BackfillRetryJob) {
 			"reason", reason)
 		return
 	}
+	delete(r.terminalSeen, key)
 	job.LastAttemptAt = time.Now()
 
 	delay := time.Duration(float64(RetryInitialDelay) * math.Pow(RetryBackoffFactor, float64(job.Attempt-1)))
@@ -134,7 +152,6 @@ func (r *MemoryRetryScheduler) Schedule(job BackfillRetryJob) {
 	}
 	job.NextRetryAt = time.Now().Add(delay)
 
-	key := retryIdentity(job)
 	if index := r.queueIndexLocked(key); index >= 0 {
 		existing := r.queue[index]
 		window := existing.window.merge(job.window)
@@ -153,6 +170,13 @@ func (r *MemoryRetryScheduler) Schedule(job BackfillRetryJob) {
 				existing.NextRetryAt = job.NextRetryAt
 			}
 			existing.window = window
+			// Keep the newest failure evidence without emitting another log line.
+			if !job.LastAttemptAt.IsZero() {
+				existing.LastAttemptAt = job.LastAttemptAt
+			}
+			if job.LastFailureCause != "" {
+				existing.LastFailureCause = job.LastFailureCause
+			}
 			r.queue[index] = existing
 		}
 	} else {

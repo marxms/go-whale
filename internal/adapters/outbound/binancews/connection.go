@@ -359,10 +359,10 @@ func (c *Connection) stopPongTimer() {
 	}
 	c.awaitingPong.Store(false)
 	c.pingSentAt = time.Time{}
-	c.pongMu.Unlock()
 	if active {
 		c.notifyPingOutstanding(false)
 	}
+	c.pongMu.Unlock()
 }
 
 // armPongTimer starts the pong deadline for the ping about to be written. Arm BEFORE the write:
@@ -383,17 +383,19 @@ func (c *Connection) armPongTimer(wait time.Duration) {
 		if !stale {
 			// Consume the deadline here so the read loop cannot count it twice.
 			c.awaitingPong.Store(false)
+			c.notifyPingOutstanding(false)
 		}
 		c.pongMu.Unlock()
 		if stale {
 			return
 		}
-		c.notifyPingOutstanding(false)
 		c.pongErrors.Add(1)
 		c.stopWith(InitiatorLocalHeartbeat, fmt.Errorf("%w: no pong within %s", ErrPongTimeout, wait))
 	})
-	c.pongMu.Unlock()
+	// Notify under the same lock that armed the generation, so a concurrent close/pong cannot
+	// interleave and leave the gauge reporting the opposite of awaitingPong.
 	c.notifyPingOutstanding(true)
+	c.pongMu.Unlock()
 }
 
 func (c *Connection) notifyPingOutstanding(active bool) {
@@ -917,12 +919,17 @@ func (c *Connection) handlePong() {
 	}
 	c.awaitingPong.Store(false)
 	c.pingSentAt = time.Time{}
+	var busy time.Duration
+	if wasAwaiting {
+		// Swap the read-loop lag and publish the gauge disarm under the same lock that guards
+		// the ping generation, so a concurrent heartbeat arm cannot interleave between them.
+		busy = time.Duration(c.pongBusyMaxNanos.Swap(0))
+		c.notifyPingOutstanding(false)
+	}
 	c.pongMu.Unlock()
 	if !wasAwaiting {
 		return
 	}
-	busy := time.Duration(c.pongBusyMaxNanos.Swap(0))
-	c.notifyPingOutstanding(false)
 	if c.observer.PongProcessingDelay != nil {
 		c.observer.PongProcessingDelay(busy)
 	}

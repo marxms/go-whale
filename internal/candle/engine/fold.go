@@ -242,6 +242,9 @@ func (ce *CandleEngine) rebuildFromChildren(exchange, marketType, symbol string,
 		}
 		parent.CreatedAt, parent.LastUpdate = old.CreatedAt, now
 		parent.LateTradeCount = old.LateTradeCount
+		if old.HasGap && !parent.HasGap {
+			ce.metrics.incGapMarkCleared("fold_children")
+		}
 		buf.SetAt(i, parent)
 		callback = ce.notifyGapChange(key, parent, step, parentTS, now, existingOnly)
 		return true

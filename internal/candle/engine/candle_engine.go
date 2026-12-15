@@ -701,6 +701,9 @@ func (ce *CandleEngine) seedCandles(exchange, marketType, symbol, tf string, see
 		nativeMs, _ := candle.ParseTimeframeMs(nativeTF)
 		allowUnknown := nativeMs > 0 && tfMs > nativeMs
 		stats = candle.MergeBatchIntoBuffer(existing, seedData, tfMs, seedNow, allowUnknown)
+		for i := 0; i < stats.Cleared; i++ {
+			ce.metrics.incGapMarkCleared("seed_union")
+		}
 	} else {
 		buf := candle.NewRingBuffer[candle.Candle](ce.bufferSize(tf))
 		for i := range seedData {
