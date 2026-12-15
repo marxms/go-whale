@@ -1410,7 +1410,7 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 			bucketOpen := gapStart >= currentBucket
 			confirmedEmpty := targetedEmpty && m.BucketConfirmedEmpty(job.ExchangeID, internalMarketType, internalSymbol, tf, gapStart)
 			validTarget := queryErr == nil && matchesTarget && fetchedTarget && !targetedWriteFailed
-			validation := classifyTargetedValidation(queryErr, fetchedTarget, matchesTarget, targetedWriteFailed, targetedEmpty, bucketOpen, confirmedEmpty)
+			validation := classifyTargetedValidation(queryErr, fetchedTarget, matchesTarget, targetedWriteFailed, targetedEmpty, bucketOpen, confirmedEmpty, len(stored))
 			if validTarget {
 				validation = TargetValidationMatched
 			}
@@ -1429,9 +1429,9 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 				if queryErr != nil {
 					attrs = append(attrs, "error", queryErr)
 				}
-				if validation == TargetValidationValuesMismatch {
+				if validation == TargetValidationValuesMismatch || validation == TargetValidationStoredMissing {
 					attrs = append(attrs, "stored_count", len(stored))
-					if len(stored) > 0 {
+					if validation == TargetValidationValuesMismatch && len(stored) > 0 {
 						field, storedValue, incomingValue := targetedDivergence(stored[0], incoming, result.TakerVolumesAuthoritative)
 						if field != "" {
 							attrs = append(attrs,
@@ -1561,15 +1561,21 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 	}
 }
 
+// sameTargetedValues reports whether the read-back row matches the fetched target. Timestamp is
+// exact; numeric fields use targetedValuesEqual so only float64 representation noise is tolerated
+// and genuine OHLCV/taker differences still fail.
 func sameTargetedValues(stored, incoming candle.Candle, takerAuthoritative bool) bool {
 	if stored.Timestamp != incoming.Timestamp ||
-		stored.Open != incoming.Open || stored.High != incoming.High ||
-		stored.Low != incoming.Low || stored.Close != incoming.Close ||
-		stored.Volume != incoming.Volume {
+		!targetedValuesEqual(stored.Open, incoming.Open) ||
+		!targetedValuesEqual(stored.High, incoming.High) ||
+		!targetedValuesEqual(stored.Low, incoming.Low) ||
+		!targetedValuesEqual(stored.Close, incoming.Close) ||
+		!targetedValuesEqual(stored.Volume, incoming.Volume) {
 		return false
 	}
 	return !takerAuthoritative ||
-		(stored.TakerBuyVolume == incoming.TakerBuyVolume && stored.TakerSellVolume == incoming.TakerSellVolume)
+		(targetedValuesEqual(stored.TakerBuyVolume, incoming.TakerBuyVolume) &&
+			targetedValuesEqual(stored.TakerSellVolume, incoming.TakerSellVolume))
 }
 
 func (m *Manager) updateBacklogHW() {
