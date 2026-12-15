@@ -6,6 +6,52 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Candle completeness marks carry a `GapKind` (`volume_incomplete`, `provisional`,
+  `unknown`) through the fold chain, hot/cold tiers and HTTP responses (`gapCause`),
+  with folded-parent sanity checks and conflict-safe revision merging.
+- Single-owner write paths: the hot tier uses a bounded write-behind queue, and
+  refused cold writes are marked `cold_pending` for repair while ambiguous DAYs are
+  quarantined instead of fencing the tier.
+- Operator recovery API: `GET /api/recovery/projection` for sparse provenance marks
+  and pending repairs, and `POST /api/recovery/reproof` for queued or inline re-proof.
+- `GET /api/batch/timeseries` for one timeframe across many symbols, with strict
+  per-request validation (`invalid_timeframe`, `batch_too_large`).
+- Configurable boot warm-seed budget (`candle_engine.warm_seed_budget_seconds`,
+  30–240 s, default 120) and its strict `GOWHALE_CANDLE_ENGINE_WARM_SEED_BUDGET_SECONDS`
+  override.
+- Partition-scoped kline reconnect/redial with per-partition stream budgets, a
+  reconnect stability floor, edge circuit breaking, bounded redial, and `/health`
+  rows for partitions, silent partitions, reconnect exhaustion and timeframe freshness.
+- Additive observability: gap targeted-validation reason/bucket counters and logs,
+  kline handler/pong/restart/redial metrics, membership census gauges and
+  `/health.membership_census`, cold health/fence/quarantine counters and
+  `/health.cold_health`, derivatives series-unavailable metrics with severity
+  classification, realtime queue depth/age gauges, and per-symbol trade buffer and
+  worker metrics with classified drop counter labels.
+
+### Changed
+
+- WebSocket edge mounts with `GOWHALE_REALTIME_WS_TICKET_SECRET`; the mint token is
+  optional for gateways that mint tickets server-side, and ticket `seq` restart
+  semantics are documented for consumers.
+- Cold flush ambiguity is resolved by WAL read-back proof: a sequenced and applied
+  batch is confirmed without replay, while an unprovable DAY is quarantined.
+- Ingestion dispatch drains the fullest symbol first and bounds buffer
+  preallocation.
+- Go toolchain, Docker image and CI workflows updated to 1.26.12, fixing stdlib
+  vulnerabilities reported by govulncheck (including GO-2026-7037).
+- Recovery scheduling prioritizes bounded targeted repairs, applies retry fairness
+  and per-timeframe cold-write budgets, and Coinalyze seeding runs coarsest-first
+  with finest-first tails.
+
+### Fixed
+
+- Targeted repair validation tolerates float64 representation noise with a strict
+  relative 1e-9 tolerance and reports empty stored reads as `stored_missing` without
+  changing retry policy.
+
 ### Planned
 
 - Certification of the first additional venue (Bybit first, then OKX).
