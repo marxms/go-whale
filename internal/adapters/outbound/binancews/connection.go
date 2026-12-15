@@ -160,6 +160,12 @@ type Connection struct {
 	handlerLatency handlerHistogram
 	// pongRTT keeps the newest pong round trips, one per heartbeat.
 	pongRTT pongRTTRing
+	// observer receives optional per-connection latency/heartbeat samples for Prometheus.
+	observer Observer
+	// pongBusyMaxNanos is the longest data-handler slice that overlapped an outstanding ping.
+	// The reader is single-threaded, so any handler work during the ping wait is read-loop lag
+	// that delayed pong processing; the maximum is the honest upper bound observed.
+	pongBusyMaxNanos atomic.Int64
 
 	// edgeBreaker, when set, removes a flapping peer IP from the dial rotation and records
 	// short-lived closes. onEdgeBan reports each newly armed breaker to the owner's metric.
@@ -222,6 +228,26 @@ type Connection struct {
 
 // Option adjusts a connection before it dials.
 type Option func(*Connection)
+
+// Observer receives per-connection latency and heartbeat samples. Nil fields are ignored. The
+// owning adapter binds partition/scope labels in the closures, so no label is invented here.
+type Observer struct {
+	// HandlerDuration is called after every registered DATA handler (control frames excluded).
+	HandlerDuration func(time.Duration)
+	// PongRTT is called with the round trip from arming our ping to receiving its pong.
+	PongRTT func(time.Duration)
+	// PongProcessingDelay is the read-loop lag observed when that pong arrived: the longest
+	// data-handler slice that overlapped the outstanding ping (zero when none did). It
+	// separates a slow handler from a slow network when PongRTT is high.
+	PongProcessingDelay func(time.Duration)
+	// PingOutstanding reports whether a ping is currently awaiting its pong.
+	PingOutstanding func(bool)
+}
+
+// WithObserver installs the optional latency/heartbeat observer.
+func WithObserver(o Observer) Option {
+	return func(c *Connection) { c.observer = o }
+}
 
 // WithReadIdle sets the idle read deadline. Zero uses the transport's 75 s bound; a longer
 // venue allowance is capped by that bound so the client heartbeat always has the final say.
@@ -326,6 +352,7 @@ func (c *Connection) extendReadDeadline(conn *websocket.Conn) {
 // is untouched: the two bounds are independent by construction.
 func (c *Connection) stopPongTimer() {
 	c.pongMu.Lock()
+	active := c.awaitingPong.Load()
 	if c.pongTimer != nil {
 		c.pongTimer.Stop()
 		c.pongTimer = nil
@@ -333,13 +360,15 @@ func (c *Connection) stopPongTimer() {
 	c.awaitingPong.Store(false)
 	c.pingSentAt = time.Time{}
 	c.pongMu.Unlock()
+	if active {
+		c.notifyPingOutstanding(false)
+	}
 }
 
 // armPongTimer starts the pong deadline for the ping about to be written. Arm BEFORE the write:
 // a fast pong must be able to cancel this deadline instead of racing a re-arm that outlives it.
 func (c *Connection) armPongTimer(wait time.Duration) {
 	c.pongMu.Lock()
-	defer c.pongMu.Unlock()
 	if c.pongTimer != nil {
 		c.pongTimer.Stop()
 	}
@@ -347,6 +376,7 @@ func (c *Connection) armPongTimer(wait time.Duration) {
 	gen := c.pongGen
 	c.awaitingPong.Store(true)
 	c.pingSentAt = time.Now()
+	c.pongBusyMaxNanos.Store(0)
 	c.pongTimer = time.AfterFunc(wait, func() {
 		c.pongMu.Lock()
 		stale := c.pongGen != gen || !c.awaitingPong.Load()
@@ -358,9 +388,49 @@ func (c *Connection) armPongTimer(wait time.Duration) {
 		if stale {
 			return
 		}
+		c.notifyPingOutstanding(false)
 		c.pongErrors.Add(1)
 		c.stopWith(InitiatorLocalHeartbeat, fmt.Errorf("%w: no pong within %s", ErrPongTimeout, wait))
 	})
+	c.pongMu.Unlock()
+	c.notifyPingOutstanding(true)
+}
+
+func (c *Connection) notifyPingOutstanding(active bool) {
+	if c.observer.PingOutstanding != nil {
+		c.observer.PingOutstanding(active)
+	}
+}
+
+// recordPongBusy raises the max data-handler slice overlapping the outstanding ping.
+func (c *Connection) recordPongBusy(d time.Duration) {
+	for {
+		current := c.pongBusyMaxNanos.Load()
+		if int64(d) <= current {
+			return
+		}
+		if c.pongBusyMaxNanos.CompareAndSwap(current, int64(d)) {
+			return
+		}
+	}
+}
+
+// pongOverlap returns the part of one data-handler slice that overlapped the outstanding ping:
+// the read-loop lag that could have delayed pong processing.
+func (c *Connection) pongOverlap(start time.Time) time.Duration {
+	if !c.awaitingPong.Load() {
+		return 0
+	}
+	c.pongMu.Lock()
+	armed := c.pingSentAt
+	c.pongMu.Unlock()
+	if armed.IsZero() {
+		return 0
+	}
+	if armed.After(start) {
+		return time.Since(armed)
+	}
+	return time.Since(start)
 }
 
 // effectiveReadIdle resolves the configured idle deadline against the transport bound.
@@ -816,7 +886,14 @@ func (c *Connection) dispatchTo(stream string, data []byte) {
 	// inside ReadMessage, before this point, so control frames never enter the histogram.
 	start := time.Now()
 	defer func() {
-		c.handlerLatency.record(time.Since(start))
+		elapsed := time.Since(start)
+		c.handlerLatency.record(elapsed)
+		if c.observer.HandlerDuration != nil {
+			c.observer.HandlerDuration(elapsed)
+		}
+		if overlap := c.pongOverlap(start); overlap > 0 {
+			c.recordPongBusy(overlap)
+		}
 		if recovered := recover(); recovered != nil {
 			c.report(fmt.Errorf("binancews: handler panic on %s: %v", stream, recovered))
 		}
@@ -829,8 +906,9 @@ func (c *Connection) dispatchTo(stream string, data []byte) {
 // unsolicited control frame) is not an RTT measurement.
 func (c *Connection) handlePong() {
 	c.pongMu.Lock()
+	wasAwaiting := c.awaitingPong.Load()
 	var rtt time.Duration
-	if c.awaitingPong.Load() && !c.pingSentAt.IsZero() {
+	if wasAwaiting && !c.pingSentAt.IsZero() {
 		rtt = time.Since(c.pingSentAt)
 	}
 	if c.pongTimer != nil {
@@ -840,8 +918,19 @@ func (c *Connection) handlePong() {
 	c.awaitingPong.Store(false)
 	c.pingSentAt = time.Time{}
 	c.pongMu.Unlock()
+	if !wasAwaiting {
+		return
+	}
+	busy := time.Duration(c.pongBusyMaxNanos.Swap(0))
+	c.notifyPingOutstanding(false)
+	if c.observer.PongProcessingDelay != nil {
+		c.observer.PongProcessingDelay(busy)
+	}
 	if rtt > 0 {
 		c.pongRTT.record(rtt)
+		if c.observer.PongRTT != nil {
+			c.observer.PongRTT(rtt)
+		}
 	}
 }
 

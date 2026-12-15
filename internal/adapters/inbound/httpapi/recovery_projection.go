@@ -57,6 +57,12 @@ type RecoveryProjectionCell struct {
 	Bucket        int64  `json:"bucket"`
 	AgeMs         int64  `json:"ageMs"`
 	NextAttemptAt int64  `json:"nextAttemptAt,omitempty"`
+	// The additive repair-progress detail: how many attempts the retry scheduler has recorded,
+	// when the last failed attempt happened, and which closed validation cause it failed with.
+	// Omitted (zero) when the repair is a first delayed attempt or the data is not tracked.
+	Attempts         int    `json:"attempts,omitempty"`
+	LastAttemptAt    int64  `json:"lastAttemptAt,omitempty"`
+	LastFailureCause string `json:"lastFailureCause,omitempty"`
 }
 
 // RecoveryProjectionResponse is the bounded, read-only projection payload.
@@ -274,15 +280,20 @@ func buildRecoveryProjection(
 
 func projectionCellFromRepair(repair recovery.PendingRepair, cause string, nowMs int64) RecoveryProjectionCell {
 	cell := RecoveryProjectionCell{
-		Symbol:    repair.Symbol,
-		Timeframe: repair.Timeframe,
-		State:     projectionInRepair,
-		Cause:     cause,
-		Bucket:    repair.Bucket,
-		AgeMs:     bucketAge(nowMs, repair.Bucket),
+		Symbol:           repair.Symbol,
+		Timeframe:        repair.Timeframe,
+		State:            projectionInRepair,
+		Cause:            cause,
+		Bucket:           repair.Bucket,
+		AgeMs:            bucketAge(nowMs, repair.Bucket),
+		Attempts:         repair.Attempts,
+		LastFailureCause: repair.LastFailureCause,
 	}
 	if !repair.NextAttemptAt.IsZero() {
 		cell.NextAttemptAt = repair.NextAttemptAt.UnixMilli()
+	}
+	if !repair.LastAttemptAt.IsZero() {
+		cell.LastAttemptAt = repair.LastAttemptAt.UnixMilli()
 	}
 	return cell
 }

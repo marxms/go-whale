@@ -42,6 +42,7 @@ func (a *App) buildStorage(cfg config.Config, tfReg *candle.TimeframeRegistry, m
 		return fmt.Errorf("failed to initialize redis store: %w", err)
 	}
 	a.redisStore = redisStore
+	redisStore.SetMetrics(a.redisMetrics)
 	a.serverProbe = redisstore.NewRedisServerProbe(redisStore.Client())
 
 	// Realtime outbound event producer. Publishes candle.close on the prefixed

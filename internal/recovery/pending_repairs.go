@@ -32,6 +32,11 @@ type PendingRepair struct {
 	Confirmation  bool
 	State         string
 	NextAttemptAt time.Time
+	// Attempts and the last-failure fields come from the scheduler entry when the repair is
+	// retrying. A delayed first attempt has no failed attempt yet, so they stay zero.
+	Attempts         int
+	LastAttemptAt    time.Time
+	LastFailureCause string
 }
 
 // PendingRepairSnapshot is one bounded read of the repairs still owed. Total counts every
@@ -84,14 +89,16 @@ func (m *Manager) PendingRepairs(exchangeID, marketType string, limit int) Pendi
 			continue
 		}
 		add(PendingRepair{
-			ExchangeID:    job.ExchangeID,
-			MarketType:    job.MarketType,
-			Symbol:        job.Symbol,
-			Timeframe:     job.TargetedTimeframe,
-			Bucket:        job.TargetedBucket,
-			Confirmation:  job.Confirmation,
-			State:         PendingRepairDelayed,
-			NextAttemptAt: delayed.at,
+			ExchangeID:       job.ExchangeID,
+			MarketType:       job.MarketType,
+			Symbol:           job.Symbol,
+			Timeframe:        job.TargetedTimeframe,
+			Bucket:           job.TargetedBucket,
+			Confirmation:     job.Confirmation,
+			State:            PendingRepairDelayed,
+			NextAttemptAt:    delayed.at,
+			Attempts:         job.RetryAttempt,
+			LastFailureCause: job.LastFailureCause,
 		})
 	}
 	m.delayedMu.Unlock()
@@ -112,9 +119,12 @@ func (m *Manager) PendingRepairs(exchangeID, marketType string, limit int) Pendi
 				Bucket:     retry.TargetedBucket,
 				// Confirmations are never retried (a retry would be a third read), so a
 				// scheduled retry can only be the first repair.
-				Confirmation:  false,
-				State:         PendingRepairRetrying,
-				NextAttemptAt: retry.NextRetryAt,
+				Confirmation:     false,
+				State:            PendingRepairRetrying,
+				NextAttemptAt:    retry.NextRetryAt,
+				Attempts:         retry.Attempt,
+				LastAttemptAt:    retry.LastAttemptAt,
+				LastFailureCause: retry.LastFailureCause,
 			})
 		}
 	}

@@ -121,6 +121,7 @@ func (a *App) sampleAndPublishFleetLiveness() {
 		silent = []health.SilentPartitionReport{verdict}
 	}
 	a.metricsCollector.SetSilentPartitions(silent)
+	a.publishMembershipCensus(subs)
 }
 
 // sampleFleetLivenessFromConfig computes PER-SYMBOL fleet freshness for every enabled scope
@@ -236,6 +237,10 @@ func (a *App) partitionHealth() ([]health.PartitionHealth, bool) {
 			LastCloseSisterAgeMs: stat.LastCloseSisterAge.Milliseconds(),
 			HandlerP99BucketMs:   stat.HandlerP99BucketMs,
 			PongRTTP99Ms:         stat.PongRTTP99Ms,
+			Redials:              stat.Redials,
+			LastCloseAgeMs:       stat.LastCloseAge.Milliseconds(),
+			FirstCause:           stat.FirstCause,
+			FirstCauseAgeMs:      stat.FirstCauseAge.Milliseconds(),
 		})
 	}
 	return out, true

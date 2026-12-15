@@ -16,7 +16,9 @@ import (
 // buildHTTP constructs the metrics collector and the /health probes.
 func (a *App) buildHTTP(cfg config.Config, tfReg *candle.TimeframeRegistry, metricsProvider *prommetrics.Provider) {
 	a.metricsCollector = httpapi.NewMetricsCollector(a.manager, a.log)
-	a.metricsCollector.SetGaugeSink(metricsProvider.HealthSink())
+	sink := metricsProvider.HealthSink()
+	a.healthSink = sink
+	a.metricsCollector.SetGaugeSink(sink)
 	a.metricsCollector.SetTimeframeRegistry(tfReg)
 	// One row per feed partition: the row is what distinguishes a silent partition from a dead
 	// fleet without reading the process's sockets.
@@ -56,6 +58,39 @@ func (a *App) buildHTTP(cfg config.Config, tfReg *candle.TimeframeRegistry, metr
 		coldStore := a.qdbStore
 		a.metricsCollector.SetColdWriteFreshness(func() (time.Duration, bool) {
 			return time.Since(coldStore.Stats().LastFlushTime), true
+		})
+	}
+	if a.qdbStore != nil || a.qdbPipeline != nil {
+		coldStore, pipeline := a.qdbStore, a.qdbPipeline
+		a.metricsCollector.SetColdHealth(func() (health.ColdHealthDetail, bool) {
+			if coldStore == nil && pipeline == nil {
+				return health.ColdHealthDetail{}, false
+			}
+			var detail health.ColdHealthDetail
+			if coldStore != nil {
+				if last := coldStore.Stats().LastFlushTime; !last.IsZero() {
+					secs := int64(time.Since(last) / time.Second)
+					if secs < 0 {
+						secs = 0
+					}
+					detail.LastCommitAgeSeconds = &secs
+				}
+			}
+			if pipeline != nil {
+				stats := pipeline.Stats()
+				detail.PendingDays = stats.PendingDays
+				detail.QuarantinedDays = stats.Quarantined
+				detail.Blocked = stats.Blocked
+				detail.BlockedPhase = stats.BlockedPhase
+				if last := pipeline.LastEnqueueAt(); !last.IsZero() {
+					secs := int64(time.Since(last) / time.Second)
+					if secs < 0 {
+						secs = 0
+					}
+					detail.LastEnqueueAgeSeconds = &secs
+				}
+			}
+			return detail, true
 		})
 	}
 
@@ -145,17 +180,18 @@ func (a *App) newHTTPRouter(
 
 	return httpapi.NewRouterWithMetricsAndLogger(
 		httpapi.ReadPorts{
-			Candles:         a.store,
-			BatchCandles:    a.store,
-			Symbols:         a.store,
-			AllSymbols:      a.store,
-			LastTrades:      a.store,
-			Metrics:         a.metricsHandler,
-			RecoveryMarks:   recoveryMarks,
-			PendingRepairs:  pendingRepairs,
-			ReproofEngine:   reproofEngine,
-			ReproofEnqueuer: reproofEnqueuer,
-			ReproofInline:   reproofInline,
+			Candles:           a.store,
+			BatchCandles:      a.store,
+			Symbols:           a.store,
+			AllSymbols:        a.store,
+			LastTrades:        a.store,
+			Metrics:           a.metricsHandler,
+			RecoveryMarks:     recoveryMarks,
+			PendingRepairs:    pendingRepairs,
+			ReproofEngine:     reproofEngine,
+			ReproofEnqueuer:   reproofEnqueuer,
+			ReproofInline:     reproofInline,
+			MarketDataMetrics: a.marketDataMetrics,
 		},
 		a.defaultExchange, a.defaultMarketType, a.metricsCollector,
 		derivReader, derivBaselines, derivPrices,

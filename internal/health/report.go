@@ -61,9 +61,11 @@ type PartitionHealth struct {
 	Frames         int64 `json:"frames"`
 	LastFrameAgeMs int64 `json:"last_frame_age_ms"`
 	// SilentSymbols is the count of symbols with no producer on this partition.
-	SilentSymbols int   `json:"silent_symbols"`
-	Reconnects    int64 `json:"reconnects"`
-	Restores      int64 `json:"restores"`
+	SilentSymbols int `json:"silent_symbols"`
+	// Reconnects is the legacy per-partition count of fleet-restart recoveries. It is kept
+	// unchanged for compatibility; Redials below counts partition-scoped redial attempts.
+	Reconnects int64 `json:"reconnects"`
+	Restores   int64 `json:"restores"`
 	// LastCloseAtMs is when the newest CLOSED kline frame was received on this partition;
 	// zero when no close has arrived since the connection opened.
 	LastCloseAtMs int64 `json:"last_close_at_ms"`
@@ -80,6 +82,14 @@ type PartitionHealth struct {
 	// pong round trip (ms) from our ping to its pong. Zero means no sample yet.
 	HandlerP99BucketMs int64 `json:"handler_p99_bucket_ms"`
 	PongRTTP99Ms       int64 `json:"pong_rtt_p99_ms"`
+	// Additive partition-restart evidence. Reconnects above stays the legacy fleet-restart count;
+	// Redials counts partition-scoped redial attempts. LastCloseAgeMs is the age of the newest
+	// socket-close evidence, and FirstCause/FirstCauseAgeMs preserve the first terminal cause so
+	// later closes cannot overwrite it.
+	Redials         int64  `json:"redials,omitempty"`
+	LastCloseAgeMs  int64  `json:"last_close_age_ms,omitempty"`
+	FirstCause      string `json:"first_cause,omitempty"`
+	FirstCauseAgeMs int64  `json:"first_cause_age_ms,omitempty"`
 }
 
 // ComponentState is the per-component verdict. "absent" means the component is not
@@ -189,12 +199,52 @@ type TimeframeFreshnessReport struct {
 }
 
 // GaugeSink is the output side of the aggregation: the two coverage gauges and the
-// liveness gauge. Nil function fields are safe no-ops. A sink is not a check: its absence
-// changes nothing about the reported status.
+// liveness gauge, plus the additive membership-census gauges. Nil function fields are safe
+// no-ops. A sink is not a check: its absence changes nothing about the reported status.
 type GaugeSink struct {
 	StreamLiveness    func(exchange, marketType string, live bool)
 	SymbolsConfigured func(exchange, marketType string, configured int)
 	SymbolsEffective  func(exchange, marketType string, effective int)
+	// MembershipCensus publishes the read-only membership census gauges (bounded labels).
+	MembershipCensus func(census MembershipCensus)
+}
+
+// MembershipAnomaly names one symbol whose membership violates the expected invariant, with a
+// bounded kind token (without_producer, multiple_producers, attached_not_subscribed,
+// subscribed_not_attached).
+type MembershipAnomaly struct {
+	Symbol string `json:"symbol"`
+	Kind   string `json:"kind"`
+}
+
+// MembershipCensus is the read-only diagnostic view comparing the subscription list with the
+// kline feed's attached partitions and muted set. It is diagnostic only: nothing reconciles or
+// mutates membership. Anomalies is bounded by the producer to keep /health small.
+type MembershipCensus struct {
+	Scope                        string              `json:"scope,omitempty"`
+	Subscribed                   int                 `json:"subscribed"`
+	Attached                     int                 `json:"attached"`
+	Muted                        int                 `json:"muted"`
+	Monitored                    int                 `json:"monitored"`
+	PartitionSlotSum             int                 `json:"partition_slot_sum"`
+	SymbolsWithoutProducer       int                 `json:"symbols_without_producer"`
+	SymbolsWithMultipleProducers int                 `json:"symbols_with_multiple_producers"`
+	AttachedNotSubscribed        int                 `json:"attached_not_subscribed"`
+	SubscribedNotAttached        int                 `json:"subscribed_not_attached"`
+	Anomalies                    []MembershipAnomaly `json:"anomalies,omitempty"`
+}
+
+// ColdHealthDetail decomposes cold-tier health from facts the streamer actually holds: the last
+// commit age, the last enqueue age (when any candle was offered), and the pipeline's pending,
+// quarantine and blocked-phase counters. Nil ages mean "not observed yet" and are omitted; the
+// block itself is absent when no cold tier is wired.
+type ColdHealthDetail struct {
+	LastCommitAgeSeconds  *int64 `json:"last_commit_age_seconds,omitempty"`
+	LastEnqueueAgeSeconds *int64 `json:"last_enqueue_age_seconds,omitempty"`
+	PendingDays           int    `json:"pending_days"`
+	QuarantinedDays       int    `json:"quarantined_days"`
+	Blocked               bool   `json:"blocked,omitempty"`
+	BlockedPhase          string `json:"blocked_phase,omitempty"`
 }
 
 // Probes are the capability-scoped inputs. Nil means "not mounted / not configured"; the
@@ -239,6 +289,11 @@ type Probes struct {
 	DerivativesPoller func() (alive, configured bool)
 	// TimeframeChecksum returns the current timeframe checksum.
 	TimeframeChecksum func() (checksum string, configured bool)
+	// MembershipCensus returns the current read-only membership census, when a kline feed with
+	// membership state is mounted. It is observational and never changes /health's verdict.
+	MembershipCensus func() (MembershipCensus, bool)
+	// ColdHealth returns the additive cold-tier decomposition, when a cold tier is wired.
+	ColdHealth func() (ColdHealthDetail, bool)
 	// GaugeSink returns the optional metrics sink.
 	GaugeSink func() GaugeSink
 }
@@ -269,6 +324,10 @@ type Report struct {
 	ColdWriteStale      bool
 	GCHeadroomRatio     *float64
 	GCHeadroomTight     bool
+
+	// Additive read-only diagnostics; nil means not configured.
+	MembershipCensus *MembershipCensus
+	ColdHealth       *ColdHealthDetail
 
 	// Components enumerates the per-capability verdicts alongside the aggregate status.
 	Components []ComponentReport
@@ -689,6 +748,22 @@ func (a *Aggregator) Evaluate() Report {
 		}
 	}
 
+	var membershipCensus *MembershipCensus
+	if a.probes.MembershipCensus != nil {
+		if census, configured := a.probes.MembershipCensus(); configured {
+			copy := census
+			membershipCensus = &copy
+		}
+	}
+
+	var coldHealth *ColdHealthDetail
+	if a.probes.ColdHealth != nil {
+		if detail, configured := a.probes.ColdHealth(); configured {
+			copy := detail
+			coldHealth = &copy
+		}
+	}
+
 	return Report{
 		Status:                 status,
 		HTTPStatus:             httpStatus,
@@ -709,6 +784,8 @@ func (a *Aggregator) Evaluate() Report {
 		ColdWriteStale:         coldStale,
 		GCHeadroomRatio:        gcRatio,
 		GCHeadroomTight:        gcTight,
+		MembershipCensus:       membershipCensus,
+		ColdHealth:             coldHealth,
 		Components:             components,
 	}
 }

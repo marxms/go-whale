@@ -65,6 +65,10 @@ type RecoveryJob struct {
 	// saturated boot sweep they may be deferred while the reserved fraction still admits the
 	// repair that clears an operator's stuck bucket.
 	Priority bool
+
+	// LastFailureCause carries the structured reason a targeted repair last failed validation.
+	// It rides the retry round-trip so the projection can name why a cell is IN_REPAIR.
+	LastFailureCause string
 }
 
 // BackfillRetryJob represents a deferred retry entry.
@@ -96,6 +100,11 @@ type BackfillRetryJob struct {
 	// Priority carries the reserved-burst flag across the retry round-trip, so a targeted repair
 	// that failed for real keeps its budget protection; a bulk retry stays non-priority.
 	Priority bool
+
+	// LastAttemptAt is when this retry was scheduled (the failure instant), retained for the
+	// read-only recovery projection. LastFailureCause names the closed validation reason.
+	LastAttemptAt    time.Time
+	LastFailureCause string
 }
 
 // recoveryWindow preserves an admitted lower bound without making it targeted.

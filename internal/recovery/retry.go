@@ -27,6 +27,16 @@ type MemoryRetryScheduler struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	log    *slog.Logger
+	// metrics is the observability port (set by Manager.SetMetrics). Zero value is a no-op.
+	metrics Metrics
+}
+
+// SetMetrics injects the observability port into the scheduler so terminal transitions are
+// counted even when the expiry happens inside Schedule.
+func (r *MemoryRetryScheduler) SetMetrics(m Metrics) {
+	r.mu.Lock()
+	r.metrics = m
+	r.mu.Unlock()
 }
 
 // SetReenqueue wires the callback used to push a due retry job back into the
@@ -104,14 +114,19 @@ func (r *MemoryRetryScheduler) Schedule(job BackfillRetryJob) {
 
 	job.Attempt++
 	if job.Attempt > RetryMaxAttempts {
+		reason := "max_attempts"
+		r.metrics.incTerminal(reason)
 		logger.OrDiscard(r.log).Error("gap recovery job exceeded max retry attempts; gap may remain open",
 			"exchange", job.ExchangeID,
 			"market_type", job.MarketType,
 			"symbol", job.Symbol,
-			"timeframe", job.Timeframe,
-			"max_attempts", RetryMaxAttempts)
+			"timeframe", retryLogTimeframe(job),
+			"bucket", job.TargetedBucket,
+			"max_attempts", RetryMaxAttempts,
+			"reason", reason)
 		return
 	}
+	job.LastAttemptAt = time.Now()
 
 	delay := time.Duration(float64(RetryInitialDelay) * math.Pow(RetryBackoffFactor, float64(job.Attempt-1)))
 	if delay > RetryMaxDelay {
@@ -161,6 +176,15 @@ func (r *MemoryRetryScheduler) queueIndexLocked(key string) int {
 	return -1
 }
 
+// retryLogTimeframe picks the most specific timeframe the job carries. Targeted jobs populate
+// TargetedTimeframe (and scheduleRetry also fills Timeframe); bulk jobs carry Timeframe only.
+func retryLogTimeframe(job BackfillRetryJob) string {
+	if job.TargetedTimeframe != "" {
+		return job.TargetedTimeframe
+	}
+	return job.Timeframe
+}
+
 // logScheduled emits the ONE accepted-schedule line for an identity.
 func (r *MemoryRetryScheduler) logScheduled(job BackfillRetryJob) {
 	logger.OrDiscard(r.log).Warn("gap recovery retry scheduled",
@@ -169,7 +193,8 @@ func (r *MemoryRetryScheduler) logScheduled(job BackfillRetryJob) {
 		"exchange", job.ExchangeID,
 		"market_type", job.MarketType,
 		"symbol", job.Symbol,
-		"timeframe", job.Timeframe,
+		"timeframe", retryLogTimeframe(job),
+		"bucket", job.TargetedBucket,
 		"retry_in", time.Until(job.NextRetryAt))
 }
 
@@ -266,7 +291,8 @@ func (r *MemoryRetryScheduler) processReadyOnce(now time.Time) {
 				"exchange", job.ExchangeID,
 				"market_type", job.MarketType,
 				"symbol", job.Symbol,
-				"timeframe", job.Timeframe,
+				"timeframe", retryLogTimeframe(job),
+				"bucket", job.TargetedBucket,
 				"threshold", RetryAlertThreshold)
 		}
 		if reenqueue != nil {

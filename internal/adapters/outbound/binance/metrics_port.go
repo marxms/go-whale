@@ -39,6 +39,14 @@ type Metrics struct {
 	KlinePartitionFrame  func(exchange, marketType string, partition int)
 	KlineRoute           func(exchange, marketType, route string)
 	KlineInit            func(exchange, marketType string)
+	// Kline transport discriminators, per partition. The partition id is finite for the life
+	// of the feed and the cause set is closed, keeping cardinality bounded.
+	KlineHandlerDurationSeconds     func(exchange, marketType string, partition int, seconds float64)
+	KlinePongRTTSeconds             func(exchange, marketType string, partition int, seconds float64)
+	KlinePongProcessingDelaySeconds func(exchange, marketType string, partition int, seconds float64)
+	KlinePingOutstanding            func(exchange, marketType string, partition int, value float64)
+	KlinePartitionRestart           func(exchange, marketType string, partition int, cause string)
+	KlinePartitionRedialFailure     func(exchange, marketType string, partition int, cause string)
 	// InitScope materializes the fixed-label series at zero before first resolution.
 	InitScope func(exchange, marketType string)
 }
@@ -196,5 +204,43 @@ func (m Metrics) incKlineRejected(exchange, marketType string) {
 func (m Metrics) setKlineAttached(exchange, marketType string, n float64) {
 	if m.KlineSymbolsAttached != nil {
 		m.KlineSymbolsAttached(exchange, marketType, n)
+	}
+}
+
+func (m Metrics) observeKlineHandlerDuration(exchange, marketType string, partition int, seconds float64) {
+	if m.KlineHandlerDurationSeconds != nil {
+		m.KlineHandlerDurationSeconds(exchange, marketType, partition, seconds)
+	}
+}
+
+func (m Metrics) observeKlinePongRTT(exchange, marketType string, partition int, seconds float64) {
+	if m.KlinePongRTTSeconds != nil {
+		m.KlinePongRTTSeconds(exchange, marketType, partition, seconds)
+	}
+}
+
+func (m Metrics) observeKlinePongProcessingDelay(exchange, marketType string, partition int, seconds float64) {
+	if m.KlinePongProcessingDelaySeconds != nil {
+		m.KlinePongProcessingDelaySeconds(exchange, marketType, partition, seconds)
+	}
+}
+
+func (m Metrics) setKlinePingOutstanding(exchange, marketType string, partition int, value float64) {
+	if m.KlinePingOutstanding != nil {
+		m.KlinePingOutstanding(exchange, marketType, partition, value)
+	}
+}
+
+// IncKlinePartitionRestart records one partition restart attempt with its bounded cause.
+func (m Metrics) IncKlinePartitionRestart(exchange, marketType string, partition int, cause string) {
+	if m.KlinePartitionRestart != nil {
+		m.KlinePartitionRestart(exchange, marketType, partition, cause)
+	}
+}
+
+// IncKlinePartitionRedialFailure records one failed partition redial with its bounded cause.
+func (m Metrics) IncKlinePartitionRedialFailure(exchange, marketType string, partition int, cause string) {
+	if m.KlinePartitionRedialFailure != nil {
+		m.KlinePartitionRedialFailure(exchange, marketType, partition, cause)
 	}
 }

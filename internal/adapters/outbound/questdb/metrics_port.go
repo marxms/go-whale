@@ -11,6 +11,9 @@ type Metrics struct {
 	ColdPipelineQuarantinedRows func(v float64)
 	ColdSeedNoopRows            func(n float64)
 	ColdPipelineDropped         func(exchange, marketType string)
+	// ColdDayFenceTotal counts DAY writes fenced mid-apply, by phase and a closed reason
+	// (deadline_exceeded, canceled, other). It survives log rotation.
+	ColdDayFenceTotal func(phase, reason string)
 }
 
 func (m Metrics) incColdPipelineDropped(exchange, marketType string) {
@@ -49,5 +52,11 @@ func (m Metrics) setColdPipelineQuarantined(days, rows float64) {
 func (m Metrics) addColdSeedNoopRows(n float64) {
 	if m.ColdSeedNoopRows != nil {
 		m.ColdSeedNoopRows(n)
+	}
+}
+
+func (m Metrics) incColdDayFence(phase, reason string) {
+	if m.ColdDayFenceTotal != nil {
+		m.ColdDayFenceTotal(phase, reason)
 	}
 }

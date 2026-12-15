@@ -215,6 +215,9 @@ func (ce *CandleEngine) rebuildFromChildren(exchange, marketType, symbol string,
 				return true
 			}
 			gapChanged := old.HasGap != hasGap || old.GapKind != gapKind
+			if old.HasGap && !hasGap {
+				ce.metrics.incGapMarkCleared("fold_children")
+			}
 			old.HasGap, old.GapKind = hasGap, gapKind
 			buf.SetAt(i, old)
 			if gapChanged {
@@ -227,6 +230,9 @@ func (ce *CandleEngine) rebuildFromChildren(exchange, marketType, symbol string,
 			// the financial payload is unchanged. A completeness change is
 			// observable; source/origin alone do not emit a revision.
 			gapChanged := old.HasGap != parent.HasGap || old.GapKind != parent.GapKind
+			if old.HasGap && !parent.HasGap {
+				ce.metrics.incGapMarkCleared("fold_children")
+			}
 			old.Source, old.Origin, old.HasGap, old.GapKind = parent.Source, parent.Origin, parent.HasGap, parent.GapKind
 			buf.SetAt(i, old)
 			if gapChanged {

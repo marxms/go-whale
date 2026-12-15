@@ -138,7 +138,12 @@ type Manager struct {
 }
 
 // SetMetrics injects the observability port. The composition root calls it before Start.
-func (m *Manager) SetMetrics(metrics Metrics) { m.metrics = metrics }
+func (m *Manager) SetMetrics(metrics Metrics) {
+	m.metrics = metrics
+	if scheduler, ok := m.retry.(interface{ SetMetrics(Metrics) }); ok {
+		scheduler.SetMetrics(metrics)
+	}
+}
 
 // NewManager creates a Manager with all subsystems wired.
 func NewManager(store StorageWriter, maxWorkers int, tfReg *candle.TimeframeRegistry, logs ...*slog.Logger) *Manager {
@@ -178,14 +183,15 @@ func NewManager(store StorageWriter, maxWorkers int, tfReg *candle.TimeframeRegi
 // count so RetryMaxAttempts is honored. The whole-symbol job re-reconciles all timeframes.
 func (m *Manager) reenqueueRetryJob(rj BackfillRetryJob) {
 	job := RecoveryJob{
-		ExchangeID:     rj.ExchangeID,
-		MarketType:     rj.MarketType,
-		Symbol:         rj.Symbol,
-		DisconnectTime: time.Now(),
-		ReconnectTime:  time.Now(),
-		RetryAttempt:   rj.Attempt,
-		window:         rj.window,
-		Priority:       rj.Priority,
+		ExchangeID:       rj.ExchangeID,
+		MarketType:       rj.MarketType,
+		Symbol:           rj.Symbol,
+		DisconnectTime:   time.Now(),
+		ReconnectTime:    time.Now(),
+		RetryAttempt:     rj.Attempt,
+		window:           rj.window,
+		Priority:         rj.Priority,
+		LastFailureCause: rj.LastFailureCause,
 	}
 	if job.window.startMs > 0 {
 		job.DisconnectTime = time.UnixMilli(job.window.startMs)
@@ -893,6 +899,7 @@ func (m *Manager) scheduleRetry(job RecoveryJob, tf string, sinceMs int64, fetch
 		Attempt: job.RetryAttempt, window: job.window,
 		TargetedTimeframe: job.TargetedTimeframe, TargetedBucket: job.TargetedBucket,
 		BoundedWindow: job.BoundedWindow, Priority: job.Priority,
+		LastFailureCause: job.LastFailureCause,
 	})
 }
 
@@ -1343,8 +1350,9 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 			stored, queryErr := m.writer.GetCandlesByScoreRange(writeCtx, job.ExchangeID, internalMarketType, internalSymbol, tf, gapStart, gapStart)
 			fetchedTarget := len(historicalCandles) > 0
 			matchesTarget := false
+			var incoming candle.Candle
 			if fetchedTarget {
-				incoming := historicalCandles[len(historicalCandles)-1]
+				incoming = historicalCandles[len(historicalCandles)-1]
 				for _, c := range stored {
 					if sameTargetedValues(c, incoming, result.TakerVolumesAuthoritative) {
 						matchesTarget = true
@@ -1352,16 +1360,44 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 					}
 				}
 			}
+			bucketOpen := gapStart >= currentBucket
+			confirmedEmpty := targetedEmpty && m.BucketConfirmedEmpty(job.ExchangeID, internalMarketType, internalSymbol, tf, gapStart)
 			validTarget := queryErr == nil && matchesTarget && fetchedTarget && !targetedWriteFailed
-			if queryErr != nil {
-				logger.OrDiscard(m.log).Warn("gap recovery worker: targeted validation query failed",
+			validation := classifyTargetedValidation(queryErr, fetchedTarget, matchesTarget, targetedWriteFailed, targetedEmpty, bucketOpen, confirmedEmpty)
+			if validTarget {
+				validation = TargetValidationMatched
+			}
+			m.metrics.incTargetedValidation(string(validation))
+			if validation != TargetValidationMatched {
+				job.LastFailureCause = string(validation)
+				attrs := []any{
 					"worker", workerID,
 					"exchange", job.ExchangeID,
 					"market_type", internalMarketType,
 					"symbol", job.Symbol,
 					"timeframe", tf,
 					"bucket", gapStart,
-					"error", queryErr)
+					"reason", string(validation),
+				}
+				if queryErr != nil {
+					attrs = append(attrs, "error", queryErr)
+				}
+				if validation == TargetValidationValuesMismatch {
+					attrs = append(attrs, "stored_count", len(stored))
+					if len(stored) > 0 {
+						field, storedValue, incomingValue := targetedDivergence(stored[0], incoming, result.TakerVolumesAuthoritative)
+						if field != "" {
+							attrs = append(attrs,
+								"divergent_field", field,
+								"stored_value", storedValue,
+								"incoming_value", incomingValue)
+						}
+					}
+				}
+				logger.OrDiscard(m.log).Warn("gap recovery worker: targeted validation failed", attrs...)
+			}
+			if validation == TargetValidationConfirmedEmpty {
+				m.metrics.incTerminal(string(TargetValidationConfirmedEmpty))
 			}
 			missing := 0
 			if !validTarget {
@@ -1373,10 +1409,10 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 					// nothing here, so asking again up to the attempt cap only burns REST and
 					// logs a terminal failure — measured on the boot sweep: 500 symbols × 12
 					// attempts of 1w in 20 min.
-					if !m.BucketConfirmedEmpty(job.ExchangeID, internalMarketType, internalSymbol, tf, gapStart) && !writeFailed {
+					if !confirmedEmpty && !writeFailed {
 						retry(tf, sinceMs, fetchLimit)
 					}
-				case gapStart >= currentBucket:
+				case bucketOpen:
 					// The bucket is still OPEN. A targeted repair cannot settle an in-progress
 					// candle — the close path owns it — so retrying now asks a question that
 					// cannot be answered yet.
@@ -1444,7 +1480,7 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 		m.metrics.setSuspendedSymbols(job.ExchangeID, internalMarketType, float64(m.breaker.suspendedCount()))
 	}
 
-	if backfilled > 0 {
+	if backfilled > 0 && errorCount > 0 {
 		logger.OrDiscard(m.log).Warn("gap recovery worker: backfill completed with errors",
 			"worker", workerID,
 			"exchange", job.ExchangeID,

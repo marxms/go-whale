@@ -84,6 +84,9 @@ func (ce *CandleEngine) ApplyRepair(exchange, marketType, symbol, tf string, c c
 				// seed union also owns the confirmation rule: two independent settled reads that
 				// measure the same values clear the mark, a single read never does.
 				merged = candle.UnionSeedInto(stored, c, tfMs, now)
+				if stored.HasGap && !merged.HasGap {
+					ce.metrics.incGapMarkCleared("confirmed_rest_read")
+				}
 			}
 			if sameRepairRecord(stored, merged) {
 				// A repeated repair writes and publishes nothing. It may still leave a MARKED

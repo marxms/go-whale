@@ -58,6 +58,9 @@ type ReadPorts struct {
 	ReproofEngine   ReproofEngine
 	ReproofEnqueuer ReproofEnqueuer
 	ReproofInline   ReproofInlineRunner
+	// MarketDataMetrics is the optional derivatives-handler observability port (zero value is a
+	// no-op, so tests building a router need not wire it).
+	MarketDataMetrics MarketDataMetrics
 }
 
 // MarginBracketProvider serves the tier-1 maintenance margin rate per catalog symbol for
@@ -152,6 +155,7 @@ func NewRouterWithMetricsAndLogger(
 		// Market data endpoints (derivatives)
 		if derivReader != nil {
 			mdHandler := NewMarketDataHandler(derivReader, derivBaselines, derivPrices, defaultExchange, defaultMarketType, tfReg, log).
+				WithMetrics(ports.MarketDataMetrics).
 				WithDerivativesWindow(derivWindow, durableTimeframes...)
 			r.Get("/api/batch/derivatives-series", mdHandler.GetBatchDerivativesSeries)
 		}

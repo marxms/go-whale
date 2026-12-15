@@ -3,7 +3,6 @@ package httpapi
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -49,8 +48,29 @@ type MarketDataHandler struct {
 	// It is a field so a test can place itself inside or after a bar instead of racing
 	// the wall clock; production leaves it nil and gets time.Now. Same idiom as
 	// DerivativesPoller.now and fundingProfileCache.nowMs.
-	nowMs func() int64
-	log   *slog.Logger
+	nowMs   func() int64
+	log     *slog.Logger
+	metrics MarketDataMetrics
+}
+
+// MarketDataMetrics is the derivatives HTTP handler's observability port. Every field is a
+// function so the adapter never imports Prometheus and a zero value is a safe no-op.
+type MarketDataMetrics struct {
+	// SeriesUnavailableTotal counts symbol read failures by timeframe and reason. No symbol
+	// label keeps cardinality bounded to the timeframe vocabulary and the closed reason set.
+	SeriesUnavailableTotal func(timeframe, reason string)
+}
+
+func (m MarketDataMetrics) incSeriesUnavailable(timeframe, reason string) {
+	if m.SeriesUnavailableTotal != nil {
+		m.SeriesUnavailableTotal(timeframe, reason)
+	}
+}
+
+// WithMetrics injects the observability port.
+func (h *MarketDataHandler) WithMetrics(m MarketDataMetrics) *MarketDataHandler {
+	h.metrics = m
+	return h
 }
 
 // NewMarketDataHandler builds the derivatives measurement handler over its read ports.
@@ -227,7 +247,24 @@ func (h *MarketDataHandler) priceIncrement(ctx context.Context, exchange, market
 const (
 	normalizedBatchReadBudget = 3 * time.Second
 	derivativesBatchWorkers   = 8
+	// derivativesFailureSampleMax bounds the symbol sample carried in the batch log; the
+	// counter is the complete count and no symbol is ever a metric label.
+	derivativesFailureSampleMax = 5
 )
+
+// derivativesFailureGroup aggregates one failure reason across a batch: the affected count and
+// a bounded sample of symbols, plus whether every member was an expected immature/coarse-series
+// absence (which decides the log severity without changing the response shape).
+type derivativesFailureGroup struct {
+	count        int
+	sample       []string
+	expectedOnly bool
+}
+
+// errCanonicalRulerUnavailable is the expected coarse-series immaturity: the canonical ruler
+// exists for the timeframe but this symbol has no observations yet. It is a declared absence, not
+// a transport failure, so the batch log keeps it out of ERROR.
+var errCanonicalRulerUnavailable = errors.New("canonical coarse ruler unavailable")
 
 func normalizedFailureReason(ctx context.Context, err error, stage string) string {
 	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
@@ -245,6 +282,9 @@ type batchDerivativesRead struct {
 	symbol    string
 	snapshots []*derivatives.DerivativesSnapshot
 	reading   NormalizedReading
+	// expectedUnavailable marks an expected immature/coarse-series absence, which must stay
+	// below ERROR severity. Deadline and transport/store failures leave it false.
+	expectedUnavailable bool
 }
 
 func (h *MarketDataHandler) readBatchSymbol(ctx context.Context, exchange, marketType, symbol, timeframe string, limit int) batchDerivativesRead {
@@ -259,6 +299,7 @@ func (h *MarketDataHandler) readBatchSymbol(ctx context.Context, exchange, marke
 		cause := normalizedFailureReason(ctx, err, "series")
 		axis := NormalizedAxis{State: "immature", Reason: cause}
 		result.reading = NormalizedReading{UnavailableReason: cause, OpenInterest: axis, LongShortRatio: axis, Price: axis}
+		result.expectedUnavailable = errors.Is(err, errCanonicalRulerUnavailable)
 		return result
 	}
 	if len(result.snapshots) != 0 {
@@ -267,6 +308,7 @@ func (h *MarketDataHandler) readBatchSymbol(ctx context.Context, exchange, marke
 	} else if cached {
 		axis := NormalizedAxis{State: "immature", NMin: baseline.NMin, Reason: "canonical history has no observations"}
 		result.reading = NormalizedReading{UnavailableReason: "series_unavailable", OpenInterest: axis, LongShortRatio: axis, Price: axis}
+		result.expectedUnavailable = true
 	}
 	return result
 }
@@ -338,7 +380,7 @@ func (h *MarketDataHandler) GetBatchDerivativesSeries(w http.ResponseWriter, r *
 	}
 	workers.Wait()
 	close(results)
-	failures := make(map[string]int)
+	failures := make(map[string]*derivativesFailureGroup)
 
 	for result := range results {
 		symbol, snapshots := result.symbol, result.snapshots
@@ -353,7 +395,19 @@ func (h *MarketDataHandler) GetBatchDerivativesSeries(w http.ResponseWriter, r *
 		// query anyway.
 		if cause := result.reading.UnavailableReason; cause != "" {
 			normalized[symbol] = result.reading
-			failures[cause]++
+			group := failures[cause]
+			if group == nil {
+				group = &derivativesFailureGroup{expectedOnly: true}
+				failures[cause] = group
+			}
+			group.count++
+			if len(group.sample) < derivativesFailureSampleMax {
+				group.sample = append(group.sample, symbol)
+			}
+			if !result.expectedUnavailable {
+				group.expectedOnly = false
+			}
+			h.metrics.incSeriesUnavailable(timeframe, cause)
 		}
 		if len(snapshots) == 0 {
 			continue
@@ -412,15 +466,25 @@ func (h *MarketDataHandler) GetBatchDerivativesSeries(w http.ResponseWriter, r *
 		// fleet-wide ruler to read instead.
 		normalized[symbol] = result.reading
 	}
-	for cause, count := range failures {
-		logger.OrDiscard(h.log).Error("derivatives batch: symbols failed",
+	for cause, group := range failures {
+		log := logger.OrDiscard(h.log)
+		attrs := []any{
 			"exchange", exchange,
 			"market_type", marketType,
 			"timeframe", timeframe,
 			"symbols", len(symbols),
 			"elapsed", time.Since(started),
 			"failure", cause,
-			"affected", count)
+			"affected", group.count,
+			"sample_symbols", group.sample,
+		}
+		// Expected immature/coarse-series absence is a declared state, not an incident: keep it
+		// at INFO. ERROR is reserved for deadline and transport/store failures.
+		if group.expectedOnly {
+			log.Info("derivatives batch: symbols failed", attrs...)
+			continue
+		}
+		log.Error("derivatives batch: symbols failed", attrs...)
 	}
 
 	writeJSON(h.log, w, http.StatusOK, BatchDerivativesSeriesEnvelope{
@@ -504,7 +568,7 @@ func (h *MarketDataHandler) derivativesReadingSeries(ctx context.Context, exchan
 			return nil, nil, true, err
 		}
 		if baseline == nil || baseline.Source != derivatives.SourceCoinalyze {
-			return nil, nil, true, fmt.Errorf("canonical coarse ruler unavailable")
+			return nil, nil, true, errCanonicalRulerUnavailable
 		}
 		tail := baseline.SeriesTail
 		if len(tail) > limit {

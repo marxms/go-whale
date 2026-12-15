@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -134,6 +135,9 @@ type klinePartition struct {
 	lastCloseAt atomic.Int64 // ms UTC of the newest CLOSED kline frame
 	reconnects  atomic.Int64
 	restores    atomic.Int64
+	// redials counts partition-scoped redial attempts for this identity (kept across
+	// RestartPartition), clarifying /health's reconnects which counts fleet restarts.
+	redials atomic.Int64
 	// faults counts THIS partition's consecutive transport errors. A feed-global counter let a
 	// healthy sister's frames reset it every few milliseconds, so a partition retrying forever was
 	// invisible: the restart verdict could only ever describe the fleet.
@@ -150,6 +154,11 @@ type klinePartition struct {
 	lastCloseDialAgeMs   int64
 	lastCloseStreams     int
 	lastCloseSisterAgeMs int64
+	lastCloseAtMs        int64
+	// firstCause retains the FIRST terminal cause this partition lifetime saw, so repeated
+	// restarts cannot overwrite the original failure.
+	firstCause     string
+	firstCauseAtMs int64
 }
 
 // PartitionStat is one connection's contribution to the feed, published so a
@@ -179,6 +188,14 @@ type PartitionStat struct {
 	// PongRTTP99Ms is the p99 pong round trip (ms) over this partition's bounded ring; zero before
 	// the first answered ping.
 	PongRTTP99Ms int64
+	// Redials counts partition-scoped redial attempts for this identity. Reconnects above is
+	// the legacy fleet-restart count and stays unchanged for compatibility.
+	Redials int64
+	// LastCloseAge is the age of the newest socket-close evidence; zero when none recorded.
+	LastCloseAge time.Duration
+	// FirstCause/FirstCauseAge preserve the first terminal cause seen on this partition.
+	FirstCause    string
+	FirstCauseAge time.Duration
 }
 
 // Mute discards a symbol's frames and retains the socket while other symbols use it.
@@ -417,18 +434,32 @@ func (f *KlineFeed) PartitionStats() []PartitionStat {
 			LastCloseSisterAge: evidence.sisterAge,
 			HandlerP99BucketMs: part.client.HandlerP99BucketMs(),
 			PongRTTP99Ms:       part.client.PongRTTP99Ms(),
+			Redials:            part.redials.Load(),
+			LastCloseAge:       durationSince(evidence.closeAtMs, now),
+			FirstCause:         evidence.firstCause,
+			FirstCauseAge:      durationSince(evidence.firstCauseAtMs, now),
 		})
 	}
 	return out
 }
 
+func durationSince(ms, nowMs int64) time.Duration {
+	if ms <= 0 || nowMs <= ms {
+		return 0
+	}
+	return time.Duration(nowMs-ms) * time.Millisecond
+}
+
 // partitionCloseEvidence is the retained terminal-event evidence, copied under the lock.
 type partitionCloseEvidence struct {
-	code      int
-	cause     string
-	dialAge   time.Duration
-	streams   int
-	sisterAge time.Duration
+	code           int
+	cause          string
+	dialAge        time.Duration
+	streams        int
+	sisterAge      time.Duration
+	closeAtMs      int64
+	firstCause     string
+	firstCauseAtMs int64
 }
 
 // closeEvidence copies the retained terminal-event evidence under the partition lock.
@@ -436,11 +467,14 @@ func (p *klinePartition) closeEvidence() partitionCloseEvidence {
 	p.lastCloseMu.Lock()
 	defer p.lastCloseMu.Unlock()
 	return partitionCloseEvidence{
-		code:      p.lastCloseCode,
-		cause:     p.lastCloseCause,
-		dialAge:   time.Duration(p.lastCloseDialAgeMs) * time.Millisecond,
-		streams:   p.lastCloseStreams,
-		sisterAge: time.Duration(p.lastCloseSisterAgeMs) * time.Millisecond,
+		code:           p.lastCloseCode,
+		cause:          p.lastCloseCause,
+		dialAge:        time.Duration(p.lastCloseDialAgeMs) * time.Millisecond,
+		streams:        p.lastCloseStreams,
+		sisterAge:      time.Duration(p.lastCloseSisterAgeMs) * time.Millisecond,
+		closeAtMs:      p.lastCloseAtMs,
+		firstCause:     p.firstCause,
+		firstCauseAtMs: p.firstCauseAtMs,
 	}
 }
 
@@ -458,12 +492,18 @@ func (p *klinePartition) recordClose(ws *binancews.Connection) {
 	if cause == "" || cause == "none" {
 		cause = evidence.Initiator
 	}
+	nowMs := time.Now().UnixMilli()
 	p.lastCloseMu.Lock()
 	p.lastCloseCode = evidence.Code
 	p.lastCloseCause = cause
 	p.lastCloseDialAgeMs = evidence.DialAge.Milliseconds()
 	p.lastCloseStreams = evidence.Streams
 	p.lastCloseSisterAgeMs = evidence.SisterLastFrameAge.Milliseconds()
+	p.lastCloseAtMs = nowMs
+	if p.firstCause == "" && cause != "" && cause != "none" {
+		p.firstCause = cause
+		p.firstCauseAtMs = nowMs
+	}
 	p.lastCloseMu.Unlock()
 }
 
@@ -643,6 +683,7 @@ func (f *KlineFeed) RestartPartition(id int) error {
 		return nil
 	}
 
+	victim.redials.Add(1)
 	opened, attached, err := f.dial(members, id)
 	if err != nil {
 		// The id and its members survive the failed dial so the owner can retry THIS partition
@@ -653,6 +694,18 @@ func (f *KlineFeed) RestartPartition(id int) error {
 		f.mu.Unlock()
 		f.registerMembership([]*klinePartition{victim})
 		return err
+	}
+	if len(opened) > 0 {
+		// The first replacement keeps the victim's id, so it also inherits the redial count
+		// and the first-cause evidence for that identity; split parts start fresh.
+		opened[0].redials.Store(victim.redials.Load())
+		victim.lastCloseMu.Lock()
+		firstCause, firstCauseAt := victim.firstCause, victim.firstCauseAtMs
+		victim.lastCloseMu.Unlock()
+		opened[0].lastCloseMu.Lock()
+		opened[0].firstCause = firstCause
+		opened[0].firstCauseAtMs = firstCauseAt
+		opened[0].lastCloseMu.Unlock()
 	}
 	for _, part := range opened {
 		part.restores.Store(int64(part.symbols))
@@ -818,10 +871,31 @@ func (f *KlineFeed) dial(symbols []string, preferredID int) ([]*klinePartition, 
 			id = preferredID
 		}
 		ctx, cancel := context.WithCancel(f.ctx)
+		metrics := f.metrics
+		exchange, marketType := f.exchange, f.marketType
+		observer := binancews.Observer{
+			HandlerDuration: func(d time.Duration) {
+				metrics.observeKlineHandlerDuration(exchange, marketType, id, d.Seconds())
+			},
+			PongRTT: func(d time.Duration) {
+				metrics.observeKlinePongRTT(exchange, marketType, id, d.Seconds())
+			},
+			PongProcessingDelay: func(d time.Duration) {
+				metrics.observeKlinePongProcessingDelay(exchange, marketType, id, d.Seconds())
+			},
+			PingOutstanding: func(active bool) {
+				value := 0.0
+				if active {
+					value = 1
+				}
+				metrics.setKlinePingOutstanding(exchange, marketType, id, value)
+			},
+		}
 		ws := binancews.NewConnection(id, f.wsBasePath,
 			binancews.WithRoute(routeFor(f.exchange, f.marketType, streamClassKline)),
 			binancews.WithReadIdle(readIdleFor(f.exchange, f.marketType)),
-			binancews.WithComponent("kline"))
+			binancews.WithComponent("kline"),
+			binancews.WithObserver(observer))
 		part := symbols[off : off+len(slice)]
 		off += len(part)
 
@@ -897,6 +971,51 @@ func (f *KlineFeed) dial(symbols []string, preferredID int) ([]*klinePartition, 
 
 // newPartitionID returns the next id for a live connection. Monotonic, never reused.
 func (f *KlineFeed) newPartitionID() int { return int(f.nextPartitionID.Add(1)) }
+
+// MembershipSnapshot is a read-only, bounded copy of the feed's membership truth sources. It
+// neither mutates membership nor reconciles anything; the census consumer compares it with the
+// subscription list and reports anomalies.
+type MembershipSnapshot struct {
+	// Slots is the sum of symbols across the live partition rows, matching /health.partitions.
+	Slots int
+	// LiveProducers maps each symbol to how many partitions with an active context carry a
+	// handler for it. A symbol on a retired/closed partition is not counted.
+	LiveProducers map[string]int
+	// Muted lists the symbols whose frames the feed discards.
+	Muted []string
+}
+
+// MembershipSnapshot returns the current partition membership, per-symbol producer counts and
+// the muted set. A partition whose context is nil or live contributes its members; a closed
+// partition's members are not producers. Only the existing membership map, partition list and
+// mute set are read.
+func (f *KlineFeed) MembershipSnapshot() MembershipSnapshot {
+	f.mu.Lock()
+	parts := append([]*klinePartition(nil), f.parts...)
+	f.mu.Unlock()
+
+	snap := MembershipSnapshot{LiveProducers: make(map[string]int), Muted: nil}
+	for _, p := range parts {
+		if p == nil {
+			continue
+		}
+		snap.Slots += p.symbols
+		if p.ctx != nil && p.ctx.Err() != nil {
+			continue
+		}
+		for _, symbol := range p.members {
+			snap.LiveProducers[symbol]++
+		}
+	}
+	if muted := f.muted.Load(); muted != nil && len(*muted) > 0 {
+		snap.Muted = make([]string, 0, len(*muted))
+		for symbol := range *muted {
+			snap.Muted = append(snap.Muted, symbol)
+		}
+		sort.Strings(snap.Muted)
+	}
+	return snap
+}
 
 // reportAttached publishes the gauge and says so out loud when a symbol ended up with no producer.
 //

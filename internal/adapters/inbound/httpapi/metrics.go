@@ -47,8 +47,12 @@ type MetricsCollector struct {
 	silentPartitions atomic.Value
 	// feedReconnectExhausted stores func() (bool, bool): the bounded redial gave up.
 	feedReconnectExhausted atomic.Value
-	aggregator             *health.Aggregator
-	log                    *slog.Logger
+	// membershipCensus stores health.MembershipCensus: read-only diagnostic snapshot.
+	membershipCensus atomic.Value
+	// coldHealth stores func() (health.ColdHealthDetail, bool): additive cold decomposition.
+	coldHealth atomic.Value
+	aggregator *health.Aggregator
+	log        *slog.Logger
 }
 
 // fleetLivenessSnapshot is the ONE atomic record the sampler publishes. The failing
@@ -110,6 +114,17 @@ func NewMetricsCollector(hybridManager HybridManagerStats, logs ...*slog.Logger)
 			probe, _ := mc.timeframeFreshness.Load().(func() ([]health.TimeframeFreshness, bool))
 			if probe == nil {
 				return nil, false
+			}
+			return probe()
+		},
+		MembershipCensus: func() (health.MembershipCensus, bool) {
+			census, ok := mc.membershipCensus.Load().(health.MembershipCensus)
+			return census, ok
+		},
+		ColdHealth: func() (health.ColdHealthDetail, bool) {
+			probe, _ := mc.coldHealth.Load().(func() (health.ColdHealthDetail, bool))
+			if probe == nil {
+				return health.ColdHealthDetail{}, false
 			}
 			return probe()
 		},
@@ -227,6 +242,20 @@ func (mc *MetricsCollector) SetFeedReconnectExhausted(probe func() (bool, bool))
 	mc.feedReconnectExhausted.Store(probe)
 }
 
+// SetMembershipCensus publishes the read-only membership census snapshot. It is diagnostic
+// only and never changes the health status.
+func (mc *MetricsCollector) SetMembershipCensus(census health.MembershipCensus) {
+	mc.membershipCensus.Store(census)
+}
+
+// SetColdHealth publishes the additive cold-tier decomposition probe. Absence means no cold
+// tier is wired and the block is omitted.
+func (mc *MetricsCollector) SetColdHealth(probe func() (health.ColdHealthDetail, bool)) {
+	if probe != nil {
+		mc.coldHealth.Store(probe)
+	}
+}
+
 // SetExpectedScopes declares the exchange:market_type scopes that MUST have a
 // healthy connected stream once the startup grace period has elapsed. Scopes
 // are canonicalized via market.FromConfig so callers may pass raw config market
@@ -277,6 +306,12 @@ type HealthResponse struct {
 	// degrades the status; it deliberately does NOT make the probe 503 — see
 	// SetColdWriteFreshness for why restarting on this makes the incident worse.
 	ColdWriteStale bool `json:"cold_write_stale,omitempty"`
+	// MembershipCensus is the additive read-only diagnostic comparing subscriptions with the
+	// kline feed's attached partitions and muted set. Omitted when no kline feed is mounted.
+	MembershipCensus *health.MembershipCensus `json:"membership_census,omitempty"`
+	// ColdHealth decomposes cold-tier health from last commit vs last enqueue age and pipeline
+	// pending/quarantine/blocked state. Omitted when no cold tier is wired.
+	ColdHealth *health.ColdHealthDetail `json:"cold_health,omitempty"`
 
 	// GCHeadroomRatio is mapped memory not returned to the OS over GOMEMLIMIT.
 	//
@@ -340,6 +375,8 @@ func (mc *MetricsCollector) Health(w http.ResponseWriter, _ *http.Request) {
 		ColdWriteStale:         report.ColdWriteStale,
 		GCHeadroomRatio:        report.GCHeadroomRatio,
 		GCHeadroomTight:        report.GCHeadroomTight,
+		MembershipCensus:       report.MembershipCensus,
+		ColdHealth:             report.ColdHealth,
 		Components:             report.Components,
 	}
 

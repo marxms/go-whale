@@ -83,7 +83,12 @@ type RedisStore struct {
 	// longer subscribed, and every one of them used to re-register itself.
 	fleetMu sync.RWMutex
 	fleet   map[string]map[string]struct{}
+	// metrics is the injected observability port. Zero value = safe no-op.
+	metrics Metrics
 }
+
+// SetMetrics injects the observability port. The composition root calls it before writes.
+func (s *RedisStore) SetMetrics(m Metrics) { s.metrics = m }
 
 // NewRedisStore builds the hot tier and verifies connectivity. ctx bounds the startup ping
 // (5s ceiling): the composition root has no request context, while tests can pass theirs.
@@ -388,6 +393,9 @@ func (s *RedisStore) SeedCandlesBatch(ctx context.Context, exchange, marketType,
 				if bar.FetchedAt > 0 && bar.RequestedAt > 0 &&
 					CandleMergeSource(bar.Source) == CandleMergeSourceRESTTotal &&
 					candle.IsAuthoritativeClosedTotal(bar, timeframeMs, now) {
+					if current.HasGap && !bar.HasGap {
+						s.metrics.incGapMarkCleared("confirmed_rest_read")
+					}
 					merged.HasGap = bar.HasGap
 					merged.GapKind = bar.GapKind
 					merged.Source = bar.Source

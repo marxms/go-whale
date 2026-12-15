@@ -15,6 +15,11 @@ type Metrics struct {
 	SeedRepairOutsideRetention    func()
 	ColdAppendAborted             func()
 	CandleSanityViolationTotal    func(exchange, marketType, timeframe, violation string)
+	// OpenBucketMarkedIncompleteTotal counts buckets newly stamped HasGap by MarkOpenBucketGapped.
+	OpenBucketMarkedIncompleteTotal func(exchange, marketType, timeframe string, n float64)
+	// GapMarkClearedTotal counts buckets whose HasGap mark was cleared, by proof source
+	// (venue_final, confirmed_rest_read, fold_children).
+	GapMarkClearedTotal func(source string)
 
 	ColdMissingBuckets  func(exchange, marketType, timeframe string, v float64)
 	ColdSymbolsWithGaps func(exchange, marketType, timeframe string, v float64)
@@ -118,6 +123,18 @@ func (m Metrics) addSeedMerge(exchange, marketType, timeframe, outcome string, n
 func (m Metrics) incCandleSanityViolation(exchange, marketType, timeframe, violation string) {
 	if m.CandleSanityViolationTotal != nil {
 		m.CandleSanityViolationTotal(exchange, marketType, timeframe, violation)
+	}
+}
+
+func (m Metrics) addOpenBucketMarkedIncomplete(exchange, marketType, timeframe string, n float64) {
+	if m.OpenBucketMarkedIncompleteTotal != nil {
+		m.OpenBucketMarkedIncompleteTotal(exchange, marketType, timeframe, n)
+	}
+}
+
+func (m Metrics) incGapMarkCleared(source string) {
+	if m.GapMarkClearedTotal != nil {
+		m.GapMarkClearedTotal(source)
 	}
 }
 

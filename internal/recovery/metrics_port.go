@@ -13,6 +13,14 @@ type Metrics struct {
 	OpenBucketSnapshotLagMs func(exchange, marketType, timeframe string, lagMs float64)
 	EmptyCycleTotal         func(exchange, marketType string)
 	RejectedCandles         func(exchange, marketType, timeframe, reason string)
+	// TargetedValidationTotal counts targeted-repair validation outcomes with a closed
+	// result enum (matched, values_mismatch, no_fetched_target, query_error, write_failed,
+	// bucket_open, confirmed_empty, empty_unconfirmed). Only the enum is a label: no bucket
+	// or symbol, so cardinality stays bounded.
+	TargetedValidationTotal func(result string)
+	// TerminalTotal counts gap-recovery repairs that reached a terminal state by reason
+	// (max_attempts, confirmed_empty).
+	TerminalTotal func(reason string)
 }
 
 func (m Metrics) incValidation(exchange, marketType, result string) {
@@ -81,5 +89,19 @@ func (m Metrics) incEmptyCycle(exchange, marketType string) {
 func (m Metrics) incRejectedCandle(exchange, marketType, timeframe, reason string) {
 	if m.RejectedCandles != nil {
 		m.RejectedCandles(exchange, marketType, timeframe, reason)
+	}
+}
+
+// incTargetedValidation records one targeted-repair validation outcome.
+func (m Metrics) incTargetedValidation(result string) {
+	if m.TargetedValidationTotal != nil {
+		m.TargetedValidationTotal(result)
+	}
+}
+
+// incTerminal records one gap-recovery repair terminal transition.
+func (m Metrics) incTerminal(reason string) {
+	if m.TerminalTotal != nil {
+		m.TerminalTotal(reason)
 	}
 }

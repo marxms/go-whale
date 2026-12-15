@@ -276,6 +276,9 @@ func (ce *CandleEngine) MarkOpenBucketGapped(exchange, marketType, tf string, sy
 			marked = append(marked, MarkedGap{Symbol: sym, Timestamp: ts})
 		}
 	}
+	if len(marked) > 0 {
+		ce.metrics.addOpenBucketMarkedIncomplete(exchange, marketType, tf, float64(len(marked)))
+	}
 	return marked
 }
 
@@ -385,6 +388,9 @@ func (ce *CandleEngine) UpdateCandle(exchange, marketType, symbol, tf string, c 
 			if !applied {
 				ce.mu.Unlock()
 				return
+			}
+			if latest.HasGap && !merged.HasGap {
+				ce.metrics.incGapMarkCleared("venue_final")
 			}
 			buf.SetLatest(merged)
 			ce.mu.Unlock()
@@ -564,6 +570,9 @@ func (ce *CandleEngine) seedCurrentBucketLocked(key CompositeKey, c candle.Candl
 		tfMs, _ := candle.ParseTimeframeMs(key.Timeframe)
 		if candle.IsAuthoritativeClosedTotal(c, tfMs, now) {
 			merged := candle.UnionSeedInto(latest, c, tfMs, now)
+			if latest.HasGap && !merged.HasGap {
+				ce.metrics.incGapMarkCleared("confirmed_rest_read")
+			}
 			if sameRepairRecord(latest, merged) {
 				applied = latest
 				break

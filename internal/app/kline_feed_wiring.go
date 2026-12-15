@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"math/rand"
 	"sync"
@@ -373,6 +374,11 @@ func (a *App) restartKlineFeedIfSilent(ctx context.Context, exchangeID, marketTy
 			"exchange", exchangeID,
 			"market_type", marketType)
 	}
+	if statsProvider, ok := feed.(partitionStatsKlineFeed); ok {
+		for _, stat := range statsProvider.PartitionStats() {
+			a.binanceMetrics.IncKlinePartitionRestart(exchangeID, marketType, stat.ID, "fleet_restart")
+		}
+	}
 	feed.Stop()
 	fleet := appendMissing(a.klineSymbols, a.klinePendingAttach)
 
@@ -441,6 +447,37 @@ type partitionScopedKlineFeed interface {
 	RestartPartition(int) error
 }
 
+// klineRestartCause maps the watchdog's restart trigger onto the bounded metric cause label.
+// A transport fault names the classified disconnect cause when available; silence stays
+// "silence"; fleet restarts use "fleet_restart".
+func klineRestartCause(cause string, stat binancesdk.PartitionStat) string {
+	switch cause {
+	case "transport fault":
+		if stat.LastCloseCause != "" {
+			return stat.LastCloseCause
+		}
+		return "transport_fault"
+	case "silence":
+		return "silence"
+	default:
+		return cause
+	}
+}
+
+// klineRedialFailureCause maps a failed partition redial error onto a small closed label set.
+func klineRedialFailureCause(err error) string {
+	switch {
+	case errors.Is(err, binancews.ErrEdgeBanned):
+		return "edge_banned"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline_exceeded"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "dial_failed"
+	}
+}
+
 // faultedKlineFeed is the optional capability for reacting to a terminal transport error. It is
 // separate so an older fake remains a valid partition-scoped feed.
 type faultedKlineFeed interface {
@@ -477,6 +514,7 @@ func (a *App) restartKlinePartition(
 	delay := a.klineBackoffPolicy().Delay(episode.attempts, rand.Float64())
 	episode.attempts++
 	episode.nextAttempt = now.Add(delay)
+	a.binanceMetrics.IncKlinePartitionRestart(exchangeID, marketType, stat.ID, klineRestartCause(cause, stat))
 
 	a.logger().Error("kline feed: one partition is not delivering; restarting ONLY that partition",
 		"partition", stat.ID,
@@ -504,6 +542,7 @@ func (a *App) restartKlinePartition(
 	if err := scoped.RestartPartition(stat.ID); err != nil {
 		// The episode keeps its attempt count and deadline: the owner retries THIS partition on a
 		// later tick. The healthy sister is not involved and the watchdog is not disarmed.
+		a.binanceMetrics.IncKlinePartitionRedialFailure(exchangeID, marketType, stat.ID, klineRedialFailureCause(err))
 		a.logger().Error("kline feed: partition restart failed; the scope keeps its other partitions",
 			"partition", stat.ID, "attempt", episode.attempts, "error", err)
 		return a.streamCtx != nil && a.streamCtx.Err() != nil

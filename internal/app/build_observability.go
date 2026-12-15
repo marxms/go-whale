@@ -41,6 +41,7 @@ func (a *App) buildObservability() (*prommetrics.Provider, error) {
 	a.realtimeMetrics = provider.Realtime()
 	a.netdiagMetrics = provider.Netdiag()
 	a.healthRedisMetrics = provider.HealthRedis()
+	a.marketDataMetrics = provider.MarketDataMetrics()
 	a.netdiagCorrelator = netdiag.New()
 	a.netdiagCorrelator.SetMetrics(a.netdiagMetrics)
 

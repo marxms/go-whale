@@ -138,6 +138,13 @@ type App struct {
 	healthRedisMetrics health.RedisBudgetMetrics
 	metricsCollector   *httpapi.MetricsCollector
 	metricsHandler     http.Handler
+	marketDataMetrics  httpapi.MarketDataMetrics
+	healthSink         health.GaugeSink
+	// membershipCensusMu guards lastMembershipCensus, the change-detection key for the bounded
+	// membership census log. The sampler is single-goroutine in production; the lock keeps
+	// direct test calls race-free.
+	membershipCensusMu   sync.Mutex
+	lastMembershipCensus string
 	// livenessHysteresis requires two consecutive failing samples before a scope is
 	// published as stale, so one missed read does not flip /health to 503.
 	livenessHysteresis livenessHysteresis

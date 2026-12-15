@@ -101,6 +101,9 @@ type Pipeline struct {
 	dropped atomic.Int64
 	errors  atomic.Int64
 	retried atomic.Int64
+	// lastEnqueueAt is the last instant a closed candle was offered to this pipeline (ms UTC).
+	// It separates "nothing is being produced" from "writes are stuck" in cold health.
+	lastEnqueueAt atomic.Int64
 
 	// metrics is the injected observability port. Zero value = safe no-op.
 	metrics Metrics
@@ -108,6 +111,28 @@ type Pipeline struct {
 
 // SetMetrics injects the observability port. The composition root calls it before Start.
 func (p *Pipeline) SetMetrics(m Metrics) { p.metrics = m }
+
+// LastEnqueueAt reports when a closed candle was last offered to the pipeline; zero means no
+// candle has been enqueued since construction.
+func (p *Pipeline) LastEnqueueAt() time.Time {
+	ms := p.lastEnqueueAt.Load()
+	if ms <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms)
+}
+
+// coldFenceReason maps a DAY-fence error onto the closed reason vocabulary.
+func coldFenceReason(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline_exceeded"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "other"
+	}
+}
 
 // NewPipeline creates a pipeline that batches closed candles for cold-store writes.
 // bufferCap controls the channel capacity; flushInterval is the maximum delay between flushes.
@@ -152,6 +177,7 @@ type ColdID struct {
 // Non-blocking: if the buffer is full, the candle is refused and its identity returned so the
 // caller can mark it not-durable; the drop is counted and the first one logged.
 func (p *Pipeline) Enqueue(exchange, marketType, symbol, timeframe string, c candle.Candle) (bool, ColdID) {
+	p.lastEnqueueAt.Store(time.Now().UnixMilli())
 	entry := candleEntry{
 		Exchange:   exchange,
 		MarketType: marketType,
@@ -640,6 +666,7 @@ func (p *Pipeline) flushWorkerTurn(entries []candleEntry) bool {
 		p.errors.Add(1)
 		p.retried.Add(int64(len(day.entries)))
 		p.publishPending(phase)
+		p.metrics.incColdDayFence(phase, coldFenceReason(err))
 		logger.OrDiscard(p.log).Error("questdb pipeline: DAY fenced",
 			"phase", phase,
 			"day", time.UnixMilli(day.entries[0].Candle.Timestamp).UTC().Format("2006-01-02"),
@@ -737,6 +764,7 @@ func (p *Pipeline) flushBatchesWithContext(ctx context.Context, entries []candle
 			p.errors.Add(1)
 			p.retried.Add(int64(len(day.entries)))
 			p.publishPending(phase)
+			p.metrics.incColdDayFence(phase, coldFenceReason(err))
 			logger.OrDiscard(p.log).Error("questdb pipeline: DAY fenced",
 				"phase", phase,
 				"day", time.UnixMilli(day.entries[0].Candle.Timestamp).UTC().Format("2006-01-02"),
