@@ -51,6 +51,24 @@ All notable changes to this project are documented here. The format follows
 - Targeted repair validation tolerates float64 representation noise with a strict
   relative 1e-9 tolerance and reports empty stored reads as `stored_missing` without
   changing retry policy.
+- Cold completeness and gap scans align weekly buckets to the Monday 00:00 UTC grid
+  used by the candle engine (`BucketTimestamp`), eliminating phantom 1w repairs for
+  every symbol when the scan runs on a Thursday; legacy bucket keys are unchanged.
+- WebSocket pong timeouts no longer close a connection while data frames are still
+  arriving, and the read deadline renews on any inbound frame; a silent peer still
+  times out.
+- The kline silence watchdog lists every silent partition and only redials one when
+  a member has a recent trade, holding quiet one-symbol partitions without marking
+  buckets while keeping transport faults and active-symbol recovery unchanged.
+- A late `x=true` venue frame clears only `GapUnknown` on the closed bucket and
+  refolds its ancestors; provisional and volume-incomplete marks still require
+  settled REST proof.
+- Canonical derivatives baseline absence is classified as expected unavailable
+  instead of a series error, while genuine store errors remain errors.
+- Flush-error WAL verification uses its own bounded context after the turn context
+  expires, avoiding false uncertain quarantines of sequenced commits.
+- `questdb pipeline: DAY fenced` logs per-phase elapsed time and the last observed
+  WAL writer/sequencer position without issuing I/O after the deadline.
 
 ### Planned
 
