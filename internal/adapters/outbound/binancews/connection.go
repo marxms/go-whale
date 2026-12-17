@@ -143,9 +143,9 @@ type Connection struct {
 	// pingInterval/pongWait drive the client heartbeat. Zero uses the defaults (30 s / 10 s).
 	pingInterval time.Duration
 	pongWait     time.Duration
-	// awaitingPong is set when a ping is sent and cleared when its pong arrives. It gates the
-	// idle deadline extension: data arriving while a pong is outstanding must not postpone the
-	// pong bound. The deadline itself is owned by pongTimer, not by the read deadline.
+	// awaitingPong is set when a ping is armed and cleared when its pong arrives or data
+	// received after the ping was written settles the deadline. The deadline itself is owned by
+	// pongTimer, not by the read deadline; readLoop renews the idle deadline on any frame.
 	awaitingPong atomic.Bool
 	// pongMu serializes the pong timer against its handler and its own callback. pongGen makes
 	// a timer that already fired unable to decide for a newer ping.
@@ -155,6 +155,11 @@ type Connection struct {
 	// pingSentAt is when the outstanding ping was ARMED. The pong handler turns it into the round
 	// trip the health report reads. Guarded by pongMu.
 	pingSentAt time.Time
+	// pingWritten is set once WriteControl(ping) returned and pingDataSeq snapshots the data
+	// frames read up to that instant. Only frames with a newer sequence settle the deadline;
+	// frames received before the ping reached the wire cannot disarm it. Guarded by pongMu.
+	pingWritten bool
+	pingDataSeq uint64
 
 	// handlerLatency is the data-handler p99 bucket evidence; the control frames never touch it.
 	handlerLatency handlerHistogram
@@ -200,6 +205,9 @@ type Connection struct {
 	handlers   map[string]Handler
 
 	lastMessageAt atomic.Int64
+	// lastDataSeq counts data frames read by readLoop; the pong timer snapshots it after a ping
+	// is written so only frames arriving after the write count as read-path evidence.
+	lastDataSeq atomic.Uint64
 	// dialedAtMs is when the socket was established; the evidence reports its age at close.
 	dialedAtMs atomic.Int64
 	// streams is the number of streams the connection carried, fixed at Connect.
@@ -359,8 +367,21 @@ func (c *Connection) stopPongTimer() {
 	}
 	c.awaitingPong.Store(false)
 	c.pingSentAt = time.Time{}
+	c.pingWritten = false
+	c.pingDataSeq = 0
 	if active {
 		c.notifyPingOutstanding(false)
+	}
+	c.pongMu.Unlock()
+}
+
+// markPingWritten snapshots the data-frame sequence after WriteControl(Ping) returned, so the
+// pong deadline can distinguish frames read after the ping from ones that raced its arming.
+func (c *Connection) markPingWritten() {
+	c.pongMu.Lock()
+	if c.awaitingPong.Load() && c.pongTimer != nil {
+		c.pingWritten = true
+		c.pingDataSeq = c.lastDataSeq.Load()
 	}
 	c.pongMu.Unlock()
 }
@@ -376,13 +397,31 @@ func (c *Connection) armPongTimer(wait time.Duration) {
 	gen := c.pongGen
 	c.awaitingPong.Store(true)
 	c.pingSentAt = time.Now()
+	c.pingWritten = false
+	c.pingDataSeq = 0
 	c.pongBusyMaxNanos.Store(0)
 	c.pongTimer = time.AfterFunc(wait, func() {
 		c.pongMu.Lock()
 		stale := c.pongGen != gen || !c.awaitingPong.Load()
 		if !stale {
+			// Data received AFTER the ping was written proves the read path is alive. Binance
+			// documents no obligation to answer client pings, so a missing pong while frames
+			// arrive is not a dead peer; disarm the deadline and let the next heartbeat probe
+			// again. Frames read before the write completed cannot settle this ping.
+			if c.pingWritten && c.lastDataSeq.Load() > c.pingDataSeq {
+				c.awaitingPong.Store(false)
+				c.pingSentAt = time.Time{}
+				c.pingWritten = false
+				c.pingDataSeq = 0
+				c.pongTimer = nil
+				c.notifyPingOutstanding(false)
+				c.pongMu.Unlock()
+				return
+			}
 			// Consume the deadline here so the read loop cannot count it twice.
 			c.awaitingPong.Store(false)
+			c.pingWritten = false
+			c.pingDataSeq = 0
 			c.notifyPingOutstanding(false)
 		}
 		c.pongMu.Unlock()
@@ -768,20 +807,20 @@ func (c *Connection) readLoop() {
 			c.stopWith(InitiatorRemote, fmt.Errorf("binancews: read: %w", err))
 			return
 		}
-		// Data proves the read path is alive, not that the peer answers our writes. While a
-		// pong is outstanding the 10 s bound must stand, so only the idle deadline is renewed.
-		if !c.awaitingPong.Load() {
-			c.extendReadDeadline(c.conn)
-		}
+		// Any inbound frame proves the read path is alive. The pong timer decides a peer that
+		// stops answering OUR ping when no data arrives; it must not let an outstanding pong
+		// stop data from renewing the idle deadline.
+		c.extendReadDeadline(c.conn)
+		c.lastDataSeq.Add(1)
 		c.lastMessageAt.Store(time.Now().UnixMilli())
 		c.dispatch(payload)
 	}
 }
 
 // heartbeatLoop pings the venue on a fixed cadence and arms an INDEPENDENT pong deadline.
-// The idle deadline alone only proves traffic arrived; the pong timer proves the peer still
-// answers on the path our writes take. Keeping them separate is what stops a busy read path
-// from hiding an unanswered ping until the idle bound.
+// The idle deadline proves only that bytes arrive; the pong timer convicts a peer that stops
+// answering our writes unless data read after the ping was written shows the read path alive.
+// Keeping the bounds separate stops a busy but unanswered peer from waiting out the idle bound.
 func (c *Connection) heartbeatLoop() {
 	defer c.wg.Done()
 	interval := c.pingInterval
@@ -817,6 +856,7 @@ func (c *Connection) heartbeatLoop() {
 				c.stopWith(InitiatorLocalHeartbeat, fmt.Errorf("%w: ping write: %w", ErrPongTimeout, err))
 				return
 			}
+			c.markPingWritten()
 		}
 	}
 }

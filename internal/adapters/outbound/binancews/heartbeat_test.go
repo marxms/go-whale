@@ -89,11 +89,9 @@ func TestHeartbeatKeepsResponsiveConnectionOpen(t *testing.T) {
 	}
 }
 
-// Traffic on the read path must not extend the PONG deadline. Before the split, every frame
-// pushed the read deadline forward, so a peer that streams data and ignores OUR ping kept the
-// 10 s bound from ever firing; the failure surfaced only as the 75 s idle timeout and was
-// misattributed. The pong timer must close it near pongWait, independent of frame arrival.
-func TestContinuousTrafficDoesNotHideAnUnansweredPing(t *testing.T) {
+// Frames arriving after our ping prove the read path is alive even though the venue does not
+// document answering client pings. A peer that streams data without a pong must not be closed.
+func TestContinuousTrafficKeepsConnectionOpenWhenPeerIgnoresPing(t *testing.T) {
 	server := newWSServer(t, func(conn *websocket.Conn, _ *http.Request) {
 		// Keep the socket busy, but never read: gorilla only answers a ping while reading.
 		for {
@@ -117,8 +115,46 @@ func TestContinuousTrafficDoesNotHideAnUnansweredPing(t *testing.T) {
 
 	select {
 	case <-c.Done():
+		t.Fatalf("a peer that sends frames while answering no ping was closed: %v", c.TerminalError())
+	case <-time.After(600 * time.Millisecond):
+	}
+}
+
+// Once the data stops, the same peer must still be convicted by the pong deadline: data is
+// liveness evidence only while it is arriving.
+func TestPongTimeoutClosesAfterContinuousTrafficStops(t *testing.T) {
+	server := newWSServer(t, func(conn *websocket.Conn, _ *http.Request) {
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		stop := time.After(200 * time.Millisecond)
+		for {
+			select {
+			case <-ticker.C:
+				if err := conn.WriteMessage(websocket.TextMessage,
+					[]byte(`{"stream":"btcusdt@aggTrade","data":{"a":1}}`)); err != nil {
+					return
+				}
+			case <-stop:
+				<-time.After(2 * time.Second)
+				return
+			}
+		}
+	})
+
+	c := NewConnection(0, wsURL(server),
+		WithReadIdle(2*time.Second),
+		WithHeartbeat(40*time.Millisecond, 80*time.Millisecond))
+	if err := c.Connect(context.Background(), map[string]Handler{
+		"btcusdt@aggTrade": func([]byte) {},
+	}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	select {
+	case <-c.Done():
 	case <-time.After(time.Second):
-		t.Fatal("a peer that sends frames and ignores our ping survived the pong deadline")
+		t.Fatal("a peer whose traffic stopped and still sends no pong survived the pong deadline")
 	}
 	if err := c.TerminalError(); !errors.Is(err, ErrPongTimeout) {
 		t.Fatalf("terminal error = %v, want ErrPongTimeout", err)
@@ -151,6 +187,25 @@ func TestPongRoundTripIsRecorded(t *testing.T) {
 	}
 	if got := c.PongRTTP99Ms(); got <= 0 {
 		t.Fatal("no pong round-trip sample was recorded for a responsive peer")
+	}
+}
+
+// Frames read after the timer was armed but before WriteControl(Ping) completed are not
+// evidence that the peer saw the ping: they must not disarm its pong deadline.
+func TestPongTimerIgnoresFramesReceivedBeforePingWrite(t *testing.T) {
+	c := NewConnection(0, "ws://127.0.0.1:1")
+	c.armPongTimer(30 * time.Millisecond)
+	c.lastDataSeq.Add(1)
+	c.lastMessageAt.Store(time.Now().UnixMilli())
+	c.markPingWritten()
+
+	select {
+	case <-c.Done():
+	case <-time.After(time.Second):
+		t.Fatal("frames read before the ping was written disarmed its pong deadline")
+	}
+	if err := c.TerminalError(); !errors.Is(err, ErrPongTimeout) {
+		t.Fatalf("terminal error = %v, want ErrPongTimeout", err)
 	}
 }
 
