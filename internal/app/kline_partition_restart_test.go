@@ -236,7 +236,7 @@ func TestWatchdogHoldsSilentPartitionWithoutRecentTrade(t *testing.T) {
 	a := &App{
 		candleEngine: ce, streamCtx: context.Background(), klineFeed: old,
 		klineScope: "binance:future", klineSymbols: symbols,
-		tradeRecency: tradeRecencyFunc(func(exchange, marketType, symbol string) (int64, bool) {
+		tradeRecency: tradeRecencyFunc(func(exchange, marketType, _ string) (int64, bool) {
 			if exchange != "binance" || marketType != "future" {
 				return 0, false
 			}
