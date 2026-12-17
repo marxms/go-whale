@@ -138,6 +138,37 @@ func (p *Pipeline) recordColdDayFence(phase string, err error) {
 	p.metrics.incColdDayFence(phase, coldFenceReason(err))
 }
 
+type coldWALPositionReporter interface {
+	LastColdWALPosition() (writer, sequencer, ageMs int64, ok bool)
+}
+
+// logColdDayFence records which phase consumed the turn budget, how long each stage ran, and
+// the newest WAL observation, without issuing I/O after the deadline has already expired.
+func (p *Pipeline) logColdDayFence(phase string, day *coldDayWrite, err error, elapsed time.Duration) {
+	args := []any{
+		"phase", phase,
+		"day", time.UnixMilli(day.entries[0].Candle.Timestamp).UTC().Format("2006-01-02"),
+		"rows", len(day.entries),
+		"remaining_days", len(p.pendingDays),
+		"target_known", day.targetKnown,
+		"target", day.target,
+		"elapsed_ms", elapsed.Milliseconds(),
+		"submit_ms", day.submitMs,
+		"capture_ms", day.captureMs,
+		"apply_ms", day.applyMs,
+		"error", err,
+	}
+	if reporter, ok := p.store.(coldWALPositionReporter); ok {
+		if writer, sequencer, ageMs, known := reporter.LastColdWALPosition(); known {
+			args = append(args,
+				"wal_writer", writer,
+				"wal_sequencer", sequencer,
+				"wal_observed_age_ms", ageMs)
+		}
+	}
+	logger.OrDiscard(p.log).Error("questdb pipeline: DAY fenced", args...)
+}
+
 // coldFenceReason maps a DAY-fence error onto the closed reason vocabulary.
 func coldFenceReason(err error) string {
 	switch {
@@ -487,6 +518,10 @@ type coldDayWrite struct {
 	target       int64
 	targetKnown  bool
 	uncertain    bool
+	// Durations of this attempt's phases (ms), recorded for the DAY-fence log only.
+	submitMs  int64
+	captureMs int64
+	applyMs   int64
 }
 
 // coldQuarantineDays bounds the quarantine list. A quarantined DAY is never resent: the REST
@@ -592,6 +627,7 @@ func (p *Pipeline) quarantineHead() *coldDayWrite {
 func (p *Pipeline) flushWorkerTurn(entries []candleEntry) bool {
 	ctx, cancel := context.WithTimeout(p.ctx, 30*time.Second)
 	defer cancel()
+	turnStarted := time.Now()
 	var held *Store
 	if len(entries) > 0 && len(p.pendingDays) == 0 {
 		p.noopExpected = false
@@ -670,6 +706,7 @@ func (p *Pipeline) flushWorkerTurn(entries []candleEntry) bool {
 		}
 		noopRows = 0
 	}
+	day.submitMs, day.captureMs, day.applyMs = 0, 0, 0
 	plan := &coldDayPlan{days: []*coldDayWrite{day}}
 	var phase string
 	var err error
@@ -683,14 +720,7 @@ func (p *Pipeline) flushWorkerTurn(entries []candleEntry) bool {
 		p.retried.Add(int64(len(day.entries)))
 		p.publishPending(phase)
 		p.recordColdDayFence(phase, err)
-		logger.OrDiscard(p.log).Error("questdb pipeline: DAY fenced",
-			"phase", phase,
-			"day", time.UnixMilli(day.entries[0].Candle.Timestamp).UTC().Format("2006-01-02"),
-			"rows", len(day.entries),
-			"remaining_days", len(p.pendingDays),
-			"target_known", day.targetKnown,
-			"target", day.target,
-			"error", err)
+		p.logColdDayFence(phase, day, err, time.Since(turnStarted))
 		return false
 	}
 	if plan.current() == nil {
@@ -775,20 +805,15 @@ func (p *Pipeline) flushBatchesWithContext(ctx context.Context, entries []candle
 			p.publishPending("QUARANTINE")
 			continue
 		}
+		day.submitMs, day.captureMs, day.applyMs = 0, 0, 0
+		attemptStarted := time.Now()
 		phase, err := applyColdDay(ctx, p.store, day)
 		if err != nil {
 			p.errors.Add(1)
 			p.retried.Add(int64(len(day.entries)))
 			p.publishPending(phase)
 			p.recordColdDayFence(phase, err)
-			logger.OrDiscard(p.log).Error("questdb pipeline: DAY fenced",
-				"phase", phase,
-				"day", time.UnixMilli(day.entries[0].Candle.Timestamp).UTC().Format("2006-01-02"),
-				"rows", len(day.entries),
-				"remaining_days", len(p.pendingDays),
-				"target_known", day.targetKnown,
-				"target", day.target,
-				"error", err)
+			p.logColdDayFence(phase, day, err, time.Since(attemptStarted))
 			return
 		}
 		noopRows := countColdNoopRows(day)
@@ -877,6 +902,7 @@ func applyColdDayUncoordinated(ctx context.Context, store coldBatchWriter, day *
 	if day.uncertain {
 		return "UNCERTAIN", &candle.ColdWriteUncertainError{Err: errors.New("reconciliation required before replay")}
 	}
+	day.submitMs, day.captureMs, day.applyMs = 0, 0, 0
 	barrier, hasBarrier := store.(candle.ColdStoreApplyBarrier)
 	phase := "SUBMIT"
 	if day.acknowledged {
@@ -902,7 +928,9 @@ func applyColdDayUncoordinated(ctx context.Context, store coldBatchWriter, day *
 		if len(groups) == 0 {
 			return "NOOP_UNGUARDED", fmt.Errorf("cold no-op DAY requires a held WAL proof")
 		}
+		started := time.Now()
 		err = store.WriteBatches(ctx, groups)
+		day.submitMs = time.Since(started).Milliseconds()
 		if err == nil {
 			day.acknowledged = true
 		} else {
@@ -916,12 +944,16 @@ func applyColdDayUncoordinated(ctx context.Context, store coldBatchWriter, day *
 	if err == nil && hasBarrier {
 		phase = "CAPTURE"
 		if !day.targetKnown {
+			started := time.Now()
 			day.target, err = barrier.CaptureApplyTarget(ctx)
+			day.captureMs = time.Since(started).Milliseconds()
 			day.targetKnown = err == nil
 		}
 		if err == nil {
 			phase = "APPLY"
+			started := time.Now()
 			err = barrier.WaitApplied(ctx, day.target)
+			day.applyMs = time.Since(started).Milliseconds()
 		}
 	}
 	return phase, err

@@ -76,6 +76,9 @@ type Store struct {
 	readBackRow func(context.Context, candle.SeriesKey, int64) (candle.Candle, bool, error)
 	// writeBatch is a test seam for the coordinated DAY state machine.
 	writeBatch func(context.Context, map[candle.SeriesKey][]candle.Candle) error
+	// now is a test seam for the reads whose closed-bucket grid depends on the wall clock.
+	// Production leaves it nil and uses time.Now.
+	now func() time.Time
 	// priors is the source of truth about what a durable row already carries. Nil in
 	// production, where it is the store itself. See derivativesPriorSource.
 	priors    derivativesPriorSource
@@ -95,6 +98,13 @@ type Store struct {
 
 	mu        sync.RWMutex
 	lastFlush time.Time
+	// lastObservedWAL keeps the newest successful wal_tables() observation so a DAY fence log
+	// can show how far apply got without issuing I/O after the deadline already expired.
+	walPosMu         sync.Mutex
+	walObserved      bool
+	lastWALWriter    int64
+	lastWALSequencer int64
+	lastWALObserved  time.Time
 
 	rowsWritten atomic.Int64
 	errCount    atomic.Int64
@@ -438,7 +448,12 @@ func (q *Store) resolveFlushError(ctx context.Context, baseline int64, baselineK
 	if !baselineKnown {
 		return &candle.ColdWriteUncertainError{Err: fmt.Errorf("questdb flush: %w", flushErr)}
 	}
-	position, err := q.readColdWALPosition(ctx)
+	// The flush error may be the turn's context expiring. Verification needs its own bounded
+	// context: reusing an expired one would turn a sequenced/applied commit into a false
+	// uncertainty and quarantine a committed DAY without ever reading the WAL.
+	verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), coldAmbiguousApplyBudget)
+	defer cancel()
+	position, err := q.readColdWALPosition(verifyCtx)
 	if err != nil {
 		return &candle.ColdWriteUncertainError{Err: fmt.Errorf(
 			"questdb flush: %w; WAL position after the failed flush: %w", flushErr, err)}
@@ -446,13 +461,11 @@ func (q *Store) resolveFlushError(ctx context.Context, baseline int64, baselineK
 	if position.sequencer <= baseline {
 		return fmt.Errorf("questdb flush: %w", flushErr)
 	}
-	waitCtx, cancel := context.WithTimeout(ctx, coldAmbiguousApplyBudget)
-	defer cancel()
-	if err := q.WaitApplied(waitCtx, position.sequencer); err != nil {
+	if err := q.WaitApplied(verifyCtx, position.sequencer); err != nil {
 		return &candle.ColdWriteUncertainError{Err: fmt.Errorf(
 			"questdb flush: %w; commit sequenced at %d was not applied: %w", flushErr, position.sequencer, err)}
 	}
-	if err := q.proveAppliedRow(waitCtx, proof); err != nil {
+	if err := q.proveAppliedRow(verifyCtx, proof); err != nil {
 		return &candle.ColdWriteUncertainError{Err: fmt.Errorf(
 			"questdb flush: %w; commit sequenced at %d could not be proven applied: %w", flushErr, position.sequencer, err)}
 	}
@@ -923,6 +936,26 @@ func (q *Store) OldestTimestampsByScope(ctx context.Context, exchange, marketTyp
 	return out, nil
 }
 
+func (q *Store) nowTime() time.Time {
+	if q.now != nil {
+		return q.now()
+	}
+	return time.Now()
+}
+
+// lastClosedBucketMs is the start of the latest CLOSED bucket on the same bucket grid the
+// candle engine writes. Epoch-modulo alignment is Thursday-based and misclassifies 1w (Monday
+// 00:00 UTC) by 72h; candle.BucketTimestamp carries the venue's grid.
+func lastClosedBucketMs(nowMs int64, timeframe string, tfMs int64) int64 {
+	if tfMs <= 0 {
+		return 0
+	}
+	if current := candle.BucketTimestamp(nowMs, timeframe); current > 0 {
+		return current - tfMs
+	}
+	return nowMs - nowMs%tfMs - tfMs
+}
+
 // ScanScopeCompleteness measures cold-tier completeness for one scope in a single grouped
 // query: missing = expected buckets between each symbol's MIN and MAX minus rows present, so a
 // dropped bottom partition never reports a phantom gap. It also reports how many symbols
@@ -947,10 +980,11 @@ func (q *Store) ScanScopeCompleteness(ctx context.Context, exchange, marketType,
 		return out, fmt.Errorf("unrecognized timeframe %q", timeframe)
 	}
 
+	now := q.nowTime()
 	// Bounded to a recent window: the unbounded form scanned every partition and never
 	// converged, since a deranked symbol kept reporting a permanent hole. The lower bound is a
 	// literal for the same partition-pruning reason as the cold read; this scan runs on a timer.
-	from := time.Now().Add(-candle.CompletenessLookbackFor(timeframe))
+	from := now.Add(-candle.CompletenessLookbackFor(timeframe))
 
 	query := completenessQuery(q.tableName, from)
 
@@ -962,8 +996,8 @@ func (q *Store) ScanScopeCompleteness(ctx context.Context, exchange, marketType,
 	defer rows.Close()
 
 	// The current bucket is still open; the one before it is the last bucket that must exist.
-	nowMs := time.Now().UnixMilli()
-	lastClosedMs := nowMs - nowMs%tfMs - tfMs
+	nowMs := now.UnixMilli()
+	lastClosedMs := lastClosedBucketMs(nowMs, timeframe, tfMs)
 
 	for rows.Next() {
 		var sym string
@@ -1004,8 +1038,8 @@ func (q *Store) ScanGapBuckets(ctx context.Context, exchange, marketType, timefr
 	if !ok || tfMs <= 0 {
 		return nil, fmt.Errorf("unrecognized timeframe %q", timeframe)
 	}
-	nowMs := time.Now().UnixMilli()
-	lastClosedMs := nowMs - nowMs%tfMs - tfMs
+	nowMs := q.nowTime().UnixMilli()
+	lastClosedMs := lastClosedBucketMs(nowMs, timeframe, tfMs)
 	tfMicros := tfMs * 1000
 	// `lead` over the cast is the only shape QuestDB accepts: the window function needs a
 	// numeric argument, and the cast yields microseconds. The tail rides in the same result
@@ -1226,7 +1260,28 @@ func (q *Store) readColdWALPosition(ctx context.Context) (coldWALPosition, error
 	if position.suspended {
 		return position, fmt.Errorf("questdb WAL table %s suspended", q.tableName)
 	}
+	q.walPosMu.Lock()
+	q.walObserved = true
+	q.lastWALWriter = position.writer
+	q.lastWALSequencer = position.sequencer
+	q.lastWALObserved = time.Now()
+	q.walPosMu.Unlock()
 	return position, nil
+}
+
+// LastColdWALPosition reports the newest WAL position observed by this store and its age. It
+// is safe to call on a failed turn after the context expired because it performs no I/O.
+func (q *Store) LastColdWALPosition() (writer, sequencer int64, ageMs int64, ok bool) {
+	q.walPosMu.Lock()
+	defer q.walPosMu.Unlock()
+	if !q.walObserved {
+		return 0, 0, 0, false
+	}
+	age := time.Since(q.lastWALObserved).Milliseconds()
+	if age < 0 {
+		age = 0
+	}
+	return q.lastWALWriter, q.lastWALSequencer, age, true
 }
 
 // CaptureApplyTarget returns the WAL sequencer position to wait for.

@@ -280,6 +280,54 @@ func TestWALBarrier_FlushErrorAfterSequencingConfirmsWithoutReplay(t *testing.T)
 	}
 }
 
+// A flush error caused by the turn's own context expiring is the moment verification matters
+// most: the commit may already be sequenced and applied. Reusing that expired context turned a
+// committed DAY into a false ColdWriteUncertainError; the verification must use its own budget.
+func TestWALBarrier_FlushErrorAfterTurnContextExpiredStillConfirms(t *testing.T) {
+	sender := newFakeLineSender()
+	sender.flushRr = errors.New("flush failed at turn deadline")
+	ctx, cancel := context.WithCancel(context.Background())
+	sender.onFlush = cancel // the turn deadline expires during the Flush
+	var mu sync.Mutex
+	reads := 0
+	q := &Store{
+		ilpSender: sender,
+		tableName: "candles",
+		ctx:       context.Background(),
+		walPosition: func(readCtx context.Context) (coldWALPosition, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			reads++
+			if reads > 1 && readCtx.Err() != nil {
+				return coldWALPosition{}, readCtx.Err()
+			}
+			switch reads {
+			case 1:
+				return coldWALPosition{writer: 10, sequencer: 10}, nil
+			case 2:
+				return coldWALPosition{writer: 10, sequencer: 11}, nil
+			default:
+				return coldWALPosition{writer: 11, sequencer: 11}, nil
+			}
+		},
+		readBackRow: func(_ context.Context, _ candle.SeriesKey, ts int64) (candle.Candle, bool, error) {
+			return candle.Candle{Timestamp: ts, Close: 1}, true, nil
+		},
+	}
+	groups := map[candle.SeriesKey][]candle.Candle{
+		mustSeriesKey("binance", "future", "BTC/USDT", "5m"): {{Timestamp: 1, Close: 1}},
+	}
+	if err := q.WriteBatches(ctx, groups); err != nil {
+		t.Fatalf("a commit sequenced before the turn deadline was classified uncertain: %v", err)
+	}
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatalf("fixture did not expire the turn context: %v", ctx.Err())
+	}
+	if sender.flushes != 1 || q.rowsWritten.Load() != 1 {
+		t.Fatalf("flushes=%d rows=%d want 1/1", sender.flushes, q.rowsWritten.Load())
+	}
+}
+
 // TestWALBarrier_AppliedRowProofDecidesTheFlushError is the other half of the S1 reading.
 // The sequencer can move because ANOTHER writer (seed, migration) committed; waiting for that
 // position says nothing about this batch. Without reading the row back, the DAY would be ACKed

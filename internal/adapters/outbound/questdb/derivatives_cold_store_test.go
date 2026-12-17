@@ -44,6 +44,7 @@ type fakeLineSender struct {
 	// rest of the batch is accepted.
 	atErrByTs map[int64]error
 	flushRr   error
+	onFlush   func()
 }
 
 func newFakeLineSender() *fakeLineSender { return &fakeLineSender{} }
@@ -114,6 +115,9 @@ func (f *fakeLineSender) AtNow(ctx context.Context) error { return f.At(ctx, tim
 
 func (f *fakeLineSender) Flush(context.Context) error {
 	f.flushes++
+	if f.onFlush != nil {
+		f.onFlush()
+	}
 	return f.flushRr
 }
 
