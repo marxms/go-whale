@@ -73,6 +73,12 @@ func MergeCandleValues(stored, incoming Candle, total bool) Candle {
 		merged := incoming
 		merged.CreatedAt = stored.CreatedAt
 		merged.HasGap, merged.GapKind = MergeGapMark(stored, incoming)
+		// A LATE FINAL FRAME SETTLES A BUCKET MARKED ONLY FOR MISSING FINALITY. The mark says
+		// we did not hear the venue's complete statement; this frame IS that statement. A
+		// provisional mark (replaced by REST) or a volume-only mark still owes its own proof.
+		if incoming.Final && stored.HasGap && stored.GapKind == GapUnknown && !incoming.HasGap {
+			merged.HasGap, merged.GapKind = false, GapUnknown
+		}
 		merged.SideUnknownCount = stored.SideUnknownCount
 		merged.LateTradeCount = stored.LateTradeCount
 		return merged

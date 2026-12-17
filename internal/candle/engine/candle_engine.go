@@ -353,6 +353,9 @@ func (ce *CandleEngine) UpdateCandle(exchange, marketType, symbol, tf string, c 
 	// read is the only way to prove such a bucket once it can no longer receive a final frame.
 	var closedMarkedFn func(CompositeKey, int64)
 	var closedMarkedTS int64
+	// clearedGapTS is a closed bucket whose unknown mark a late final frame just settled; its
+	// ancestors are rebuilt from now-complete children instead of re-marked as incomplete.
+	var clearedGapTS int64
 
 	ce.mu.Lock()
 
@@ -490,9 +493,19 @@ func (ce *CandleEngine) UpdateCandle(exchange, marketType, symbol, tf string, c 
 	default:
 		// Historical candle (c.Timestamp < latest.Timestamp): the bucket already rolled.
 		// The branch is chosen by the declared Source, never by magnitude.
-		if corrected := ce.mergeHistorical(key, buf, c, now); corrected != nil && ce.onRevised != nil {
-			revisedCopy := *corrected
-			revisedFn = func() { ce.onRevised(key, revisedCopy) }
+		var storedMarked bool
+		if stored := candle.FindByTimestamp(buf, c.Timestamp); stored != nil {
+			storedMarked = stored.HasGap
+		}
+		if corrected := ce.mergeHistorical(key, buf, c, now); corrected != nil {
+			if storedMarked && !corrected.HasGap {
+				ce.metrics.incGapMarkCleared("venue_final")
+				clearedGapTS = corrected.Timestamp
+			}
+			if ce.onRevised != nil {
+				revisedCopy := *corrected
+				revisedFn = func() { ce.onRevised(key, revisedCopy) }
+			}
 		}
 	}
 
@@ -510,6 +523,9 @@ func (ce *CandleEngine) UpdateCandle(exchange, marketType, symbol, tf string, c 
 	// close transition, so only a genuinely unsettled bucket gets here.
 	if repairNeeded {
 		ce.RepairAncestors(exchange, marketType, tf, []MarkedGap{{Symbol: symbol, Timestamp: repairTS}})
+	}
+	if clearedGapTS > 0 {
+		ce.FoldUp(exchange, marketType, symbol, tf, clearedGapTS)
 	}
 	// The bucket just left the head, so a settled read can prove it from now on. Request that
 	// read now; waiting for a final frame is what left buckets marked forever after a boot.
