@@ -2,7 +2,7 @@
 
 ## Toolchain
 
-- Go 1.26.10 (pinned by the `toolchain` directive in `go.mod`)
+- Go 1.26.12 (pinned by the `toolchain` directive in `go.mod`)
 - Docker and Docker Compose (for the example stack and integration checks)
 - Python 3 (for the import-boundary gate)
 - `golangci-lint` v2.13.2, `govulncheck` v1.1.4 and `actionlint` v1.7.7 are

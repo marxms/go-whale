@@ -456,6 +456,7 @@ type coinalyzeAdmissionUnit struct {
 	interval  string
 	from      time.Time
 	symbols   []string
+	seeding   bool
 }
 
 // coinalyzeAdmissionInterval is the spacing between batches entering a cycle: what remains
@@ -501,7 +502,18 @@ func reportCoinalyzePace(log *slog.Logger, batches int, cycle, admission time.Du
 // pace needs the batch count before the first one. It drops unsupported timeframes, separates
 // the window groups and slices each into batches in emission order.
 func (p *CoinalyzePoller) planCycle(to time.Time, semear, cauda []string) []coinalyzeAdmissionUnit {
-	var plan []coinalyzeAdmissionUnit
+	var plan, front, seeds []coinalyzeAdmissionUnit
+	// THE FINEST TAIL GOES FIRST. The cycle is ~182 batches at the provider's floor, so the
+	// LAST timeframe's tail is written hours after the cycle starts. With 5m last (the
+	// coarsest-first seed order), the durable 5m derivatives sat hours behind and the
+	// freshness guard reported it (measured: 353 minutes). The tail of the finest frame is
+	// the one that must be current; the 1d seed follows it, still early in the cycle.
+	finest := ""
+	for _, timeframe := range p.timeframes {
+		if tfMs, ok := candle.ParseTimeframeMs(timeframe); ok && (finest == "" || tfMs < finestMs(finest)) {
+			finest = timeframe
+		}
+	}
 
 	for _, timeframe := range p.timeframes {
 		interval, err := CoinalyzeInterval(timeframe)
@@ -528,16 +540,49 @@ func (p *CoinalyzePoller) planCycle(to time.Time, semear, cauda []string) []coin
 					"from", from.Format("2006-01-02"))
 			}
 			for _, batch := range coinalyze.CoinalyzeSymbolBatches(grupo.ids) {
-				plan = append(plan, coinalyzeAdmissionUnit{
+				unit := coinalyzeAdmissionUnit{
 					timeframe: timeframe,
 					interval:  interval,
 					from:      from,
 					symbols:   batch,
-				})
+					seeding:   grupo.seeding,
+				}
+				switch {
+				case grupo.seeding:
+					// SEEDS BEFORE TAILS. A stale-head symbol re-enters the deep pass
+					// (2,000 points); interleaved with 25 tail batches per timeframe it
+					// waited hours. The seeds are one batch per timeframe — a few minutes —
+					// and closing the deep hole is the whole point of the re-seed.
+					seeds = append(seeds, unit)
+				case len(p.timeframes) > 1 && timeframe == finest:
+					front = append(front, unit)
+				default:
+					plan = append(plan, unit)
+				}
 			}
 		}
 	}
-	return plan
+	// THE TAILS RUN FINEST-FIRST, the seeds coarsest-first. Both orders are deliberate: the
+	// seeds exist for the coarsest frame's health (1d first), while a tail is freshness and the
+	// short frames are the ones a chart or a signal reads. Coarsest-first tails left the 15m
+	// at the end of a 4.4h cycle — measured, a 9h lag mid-cycle against the accepted 4.4h.
+	sort.SliceStable(plan, func(i, j int) bool {
+		left, leftOK := candle.ParseTimeframeMs(plan[i].timeframe)
+		right, rightOK := candle.ParseTimeframeMs(plan[j].timeframe)
+		if !leftOK || !rightOK {
+			return false
+		}
+		return left < right
+	})
+	return append(front, append(seeds, plan...)...)
+}
+
+// finestMs is the bucket size of a timeframe, 0 when unparseable.
+func finestMs(timeframe string) int64 {
+	if ms, ok := candle.ParseTimeframeMs(timeframe); ok {
+		return ms
+	}
+	return 0
 }
 
 // pacer assembles one cycle's admission source.

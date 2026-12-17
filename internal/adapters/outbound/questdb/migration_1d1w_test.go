@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -779,7 +780,9 @@ func TestSoleCopyMigration_CaptureFailureRetainsPredecessorIntoPipeline(t *testi
 	reads := 0
 	cold.walPosition = func(context.Context) (coldWALPosition, error) {
 		reads++
-		if reads == 1 {
+		// read 1 is the pre-send WAL baseline; the cancellation lands on CaptureApplyTarget,
+		// which is what leaves the DAY acknowledged but unapplied.
+		if reads == 2 {
 			return coldWALPosition{}, errors.New("metadata unavailable")
 		}
 		return coldWALPosition{writer: int64(sender.flushes), sequencer: int64(sender.flushes)}, nil
@@ -803,6 +806,16 @@ func TestSoleCopyMigration_CaptureFailureRetainsPredecessorIntoPipeline(t *testi
 func TestSoleCopyMigration_UncertainPredecessorBlocksPipelineWithoutSendingIt(t *testing.T) {
 	hot, cold, sender := migrationTransitionRig(t)
 	sender.flushRr = errors.New("ACK lost")
+	reads := 0
+	cold.walPosition = func(context.Context) (coldWALPosition, error) {
+		reads++
+		// The flush failed AND the WAL could not be read afterwards: the outcome is genuinely
+		// unknown. A flush error whose sequencer did not move is retryable, not uncertain.
+		if reads == 2 {
+			return coldWALPosition{}, errors.New("metadata unavailable")
+		}
+		return coldWALPosition{writer: int64(sender.flushes), sequencer: int64(sender.flushes)}, nil
+	}
 	_, err := NewSoleCopyMigrator(hot, cold).Run(context.Background(), SoleCopyMigrationOptions{Timeframes: []string{"1d"}, Apply: true})
 	if err == nil || cold.pendingPlan.current() == nil || !cold.pendingPlan.current().uncertain {
 		t.Fatalf("migration uncertainty discarded: %v", err)
@@ -824,7 +837,13 @@ func TestColdDayCoordinator_CancelledWaitDoesNotHoldILPForDerivatives(t *testing
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
 	done := make(chan error, 1)
+	reads := atomic.Int64{}
 	cold.walPosition = func(ctx context.Context) (coldWALPosition, error) {
+		// The baseline read is answered immediately; the apply barrier is the blocking read
+		// this test needs, after the DAY has already been transmitted.
+		if reads.Add(1) == 1 {
+			return coldWALPosition{}, nil
+		}
 		select {
 		case entered <- struct{}{}:
 		default:
@@ -897,7 +916,9 @@ func TestColdDayCoordinator_PrefixThenPreSendCancelStillRetainsMigrationTail(t *
 	reads := 0
 	cold.walPosition = func(context.Context) (coldWALPosition, error) {
 		reads++
-		if reads == 2 {
+		// read 1 is the pre-send baseline of DAY1, read 2 its capture; the cancellation lands
+		// on its apply wait, so DAY1 is confirmed and the migration tail must survive.
+		if reads == 3 {
 			cancel()
 		}
 		return coldWALPosition{writer: int64(sender.flushes), sequencer: int64(sender.flushes)}, nil

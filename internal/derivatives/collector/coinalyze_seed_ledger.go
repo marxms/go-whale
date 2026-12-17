@@ -48,6 +48,9 @@ import (
 // means "I do not know".
 type CoinalyzeSeedLedger interface {
 	OldestDerivativesBySymbol(ctx context.Context, source, exchange, marketType, timeframe string) (map[string]time.Time, error)
+	// LatestDerivativesBySymbol is the freshness half: depth without recent coverage is a
+	// series that stopped, and the tail window cannot reach its hole.
+	LatestDerivativesBySymbol(ctx context.Context, source, exchange, marketType, timeframe string) (map[string]time.Time, error)
 }
 
 // durableSeeded returns the provider ids the DURABLE TIER proves have already received the deep
@@ -85,6 +88,12 @@ func (p *CoinalyzePoller) durableSeeded(
 				"timeframe", timeframe, "error", err)
 			return nil
 		}
+		latest, err := p.seedLedger.LatestDerivativesBySymbol(ctx, coinalyzeSourceName, p.exchange, p.marketType, timeframe)
+		if err != nil {
+			logger.OrDiscard(p.log).Warn("coinalyze: durable latest unreadable; seeding returns to process lifetime only",
+				"timeframe", timeframe, "error", err)
+			return nil
+		}
 		fronteira := to.Add(-p.windowFor(timeframe, false))
 		for id := range candidatos {
 			target, resolvido := resolved[id]
@@ -98,6 +107,14 @@ func (p *CoinalyzePoller) durableSeeded(
 			// permanent.
 			ponto, temLinha := oldest[target.internal]
 			if !temLinha || !ponto.Before(fronteira) {
+				delete(candidatos, id)
+				continue
+			}
+			// FRESHNESS IS THE OTHER HALF. A series that stopped before the tail boundary
+			// passes the depth check and never re-seeds: measured, 13 active symbols with a
+			// medium-TF hole of up to 15 days. A stale head means "call the deep pass again".
+			recente, temRecente := latest[target.internal]
+			if !temRecente || recente.Before(fronteira) {
 				delete(candidatos, id)
 			}
 		}

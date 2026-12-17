@@ -388,3 +388,48 @@ func sameStringSet(a, b []string) bool {
 	}
 	return true
 }
+
+// TestReconcileOnceCoversThePersistedGap pins the window to the gap the symbol actually
+// has, not to the tick interval: a 2h hole must be enqueued from 2h ago even when the
+// pass runs every 30 minutes. The old behavior enqueued [now-window, now] and left every
+// hole deeper than one tick unrepaired.
+func TestReconcileOnceCoversThePersistedGap(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	window := 30 * time.Minute
+	scope := Scope{ExchangeID: "binance", MarketType: market.Future}
+	internalMarket := scope.MarketType.String()
+	fp := &fakeTimestampProvider{latest: map[string]int64{}}
+	for sym, age := range map[string]time.Duration{"BTC/USDT": 2 * time.Hour, "ETH/USDT": time.Hour} {
+		fp.latest[fp.key(scope.ExchangeID, internalMarket, market.NormalizeSymbol(sym), "5m")] = now.Add(-age).UnixMilli()
+	}
+	orch := &recordingOrchestrator{}
+	b := NewBackstop(orch, fp, []Scope{scope}, []string{"5m"}, Metrics{})
+
+	got := b.ReconcileOnce(t.Context(), []string{"binance:future:BTC/USDT", "binance:future:ETH/USDT"}, now, window, nil)
+	if got != 1 || len(orch.calls) != 1 {
+		t.Fatalf("ReconcileOnce scopes=%d calls=%d, want 1 and 1", got, len(orch.calls))
+	}
+	if want := now.Add(-2 * time.Hour); !orch.calls[0].since.Equal(want) {
+		t.Fatalf("since = %v, want the earliest persisted gap %v", orch.calls[0].since, want)
+	}
+}
+
+// TestReconcileOnceCapsTheDeepGap bounds a very old persisted timestamp: the backstop
+// heals a gap, it does not re-download the series.
+func TestReconcileOnceCapsTheDeepGap(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	scope := Scope{ExchangeID: "binance", MarketType: market.Future}
+	internalMarket := scope.MarketType.String()
+	fp := &fakeTimestampProvider{latest: map[string]int64{}}
+	fp.latest[fp.key(scope.ExchangeID, internalMarket, market.NormalizeSymbol("BTC/USDT"), "5m")] = now.Add(-30 * 24 * time.Hour).UnixMilli()
+	orch := &recordingOrchestrator{}
+	b := NewBackstop(orch, fp, []Scope{scope}, []string{"5m"}, Metrics{})
+
+	b.ReconcileOnce(t.Context(), []string{"binance:future:BTC/USDT"}, now, 30*time.Minute, nil)
+	if len(orch.calls) != 1 {
+		t.Fatalf("calls = %d, want 1", len(orch.calls))
+	}
+	if want := now.Add(-BackstopMaxWindow); !orch.calls[0].since.Equal(want) {
+		t.Fatalf("since = %v, want the cap %v", orch.calls[0].since, want)
+	}
+}

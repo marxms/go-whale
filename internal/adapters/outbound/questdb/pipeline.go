@@ -51,15 +51,17 @@ func (t realAdmissionTimer) C() <-chan time.Time { return t.Timer.C }
 
 // PipelineStats exposes operational metrics for the QuestDB pipeline.
 type PipelineStats struct {
-	Flushed      int64  `json:"flushed"`
-	Dropped      int64  `json:"dropped"`
-	Pending      int    `json:"pending"`
-	Errors       int64  `json:"errors"`
-	Retried      int64  `json:"retried"`
-	RetryLen     int    `json:"retry_queue_len"`
-	Blocked      bool   `json:"blocked"`
-	BlockedPhase string `json:"blocked_phase,omitempty"`
-	PendingDays  int    `json:"pending_days"`
+	Flushed        int64  `json:"flushed"`
+	Dropped        int64  `json:"dropped"`
+	Pending        int    `json:"pending"`
+	Errors         int64  `json:"errors"`
+	Retried        int64  `json:"retried"`
+	RetryLen       int    `json:"retry_queue_len"`
+	Blocked        bool   `json:"blocked"`
+	BlockedPhase   string `json:"blocked_phase,omitempty"`
+	PendingDays    int    `json:"pending_days"`
+	Quarantined    int    `json:"quarantined_days"`
+	QuarantineRows int    `json:"quarantine_rows"`
 }
 
 // Pipeline accumulates closed candles and flushes them to QuestDB in batches.
@@ -76,11 +78,16 @@ type Pipeline struct {
 
 	// Pending work remains owned by the single flush loop until its DAY is applied.
 	// RAM ownership is unchanged: this is not a durable outbox.
-	pendingDays      []*coldDayWrite
-	stateMu          sync.Mutex
-	pendingRows      int
-	pendingCount     int
-	blockedPhase     string
+	pendingDays  []*coldDayWrite
+	stateMu      sync.Mutex
+	pendingRows  int
+	pendingCount int
+	blockedPhase string
+	// quarantined retains outcome-uncertain DAYs that will NEVER be resent; the REST repair
+	// owns their buckets. It is bounded by coldQuarantineDays. Only the flush loop mutates it.
+	quarantined      []*coldDayWrite
+	quarantineDays   int
+	quarantineRows   int
 	changed          chan struct{}
 	waiters          int
 	stallSince       time.Time
@@ -94,6 +101,11 @@ type Pipeline struct {
 	dropped atomic.Int64
 	errors  atomic.Int64
 	retried atomic.Int64
+	// lastEnqueueAt is the last instant a closed candle was offered to this pipeline (ms UTC).
+	// It separates "nothing is being produced" from "writes are stuck" in cold health.
+	lastEnqueueAt atomic.Int64
+	// lastFenceAt is the last instant a DAY fence occurred (ms UTC), exposed by /health.
+	lastFenceAt atomic.Int64
 
 	// metrics is the injected observability port. Zero value = safe no-op.
 	metrics Metrics
@@ -101,6 +113,73 @@ type Pipeline struct {
 
 // SetMetrics injects the observability port. The composition root calls it before Start.
 func (p *Pipeline) SetMetrics(m Metrics) { p.metrics = m }
+
+// LastEnqueueAt reports when a closed candle was last offered to the pipeline; zero means no
+// candle has been enqueued since construction.
+func (p *Pipeline) LastEnqueueAt() time.Time {
+	ms := p.lastEnqueueAt.Load()
+	if ms <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms)
+}
+
+// LastFenceAt reports when the pipeline last fenced a DAY; zero means no fence observed.
+func (p *Pipeline) LastFenceAt() time.Time {
+	ms := p.lastFenceAt.Load()
+	if ms <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms)
+}
+
+func (p *Pipeline) recordColdDayFence(phase string, err error) {
+	p.lastFenceAt.Store(time.Now().UnixMilli())
+	p.metrics.incColdDayFence(phase, coldFenceReason(err))
+}
+
+type coldWALPositionReporter interface {
+	LastColdWALPosition() (writer, sequencer, ageMs int64, ok bool)
+}
+
+// logColdDayFence records which phase consumed the turn budget, how long each stage ran, and
+// the newest WAL observation, without issuing I/O after the deadline has already expired.
+func (p *Pipeline) logColdDayFence(phase string, day *coldDayWrite, err error, elapsed time.Duration) {
+	args := []any{
+		"phase", phase,
+		"day", time.UnixMilli(day.entries[0].Candle.Timestamp).UTC().Format("2006-01-02"),
+		"rows", len(day.entries),
+		"remaining_days", len(p.pendingDays),
+		"target_known", day.targetKnown,
+		"target", day.target,
+		"elapsed_ms", elapsed.Milliseconds(),
+		"submit_ms", day.submitMs,
+		"capture_ms", day.captureMs,
+		"apply_ms", day.applyMs,
+		"error", err,
+	}
+	if reporter, ok := p.store.(coldWALPositionReporter); ok {
+		if writer, sequencer, ageMs, known := reporter.LastColdWALPosition(); known {
+			args = append(args,
+				"wal_writer", writer,
+				"wal_sequencer", sequencer,
+				"wal_observed_age_ms", ageMs)
+		}
+	}
+	logger.OrDiscard(p.log).Error("questdb pipeline: DAY fenced", args...)
+}
+
+// coldFenceReason maps a DAY-fence error onto the closed reason vocabulary.
+func coldFenceReason(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline_exceeded"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "other"
+	}
+}
 
 // NewPipeline creates a pipeline that batches closed candles for cold-store writes.
 // bufferCap controls the channel capacity; flushInterval is the maximum delay between flushes.
@@ -131,9 +210,21 @@ func NewPipeline(store candle.ColdStore, bufferCap int, flushInterval time.Durat
 	}
 }
 
-// Enqueue adds a closed candle to the pipeline buffer.
-// Non-blocking: if the buffer is full, the candle is dropped and a warning is logged.
-func (p *Pipeline) Enqueue(exchange, marketType, symbol, timeframe string, c candle.Candle) {
+// ColdID identifies the closed candle an Enqueue refused, so the caller can mark it and
+// schedule a targeted repair without opening a second cold writer.
+type ColdID struct {
+	Exchange   string
+	MarketType string
+	Symbol     string
+	Timeframe  string
+	Timestamp  int64
+}
+
+// Enqueue adds a closed candle to the pipeline buffer and reports whether it was admitted.
+// Non-blocking: if the buffer is full, the candle is refused and its identity returned so the
+// caller can mark it not-durable; the drop is counted and the first one logged.
+func (p *Pipeline) Enqueue(exchange, marketType, symbol, timeframe string, c candle.Candle) (bool, ColdID) {
+	p.lastEnqueueAt.Store(time.Now().UnixMilli())
 	entry := candleEntry{
 		Exchange:   exchange,
 		MarketType: marketType,
@@ -141,11 +232,20 @@ func (p *Pipeline) Enqueue(exchange, marketType, symbol, timeframe string, c can
 		Timeframe:  timeframe,
 		Candle:     c,
 	}
+	id := ColdID{
+		Exchange:   exchange,
+		MarketType: marketType,
+		Symbol:     symbol,
+		Timeframe:  timeframe,
+		Timestamp:  c.Timestamp,
+	}
 
 	select {
 	case p.buffer <- entry:
+		return true, id
 	default:
 		dropped := p.dropped.Add(1)
+		p.metrics.incColdPipelineDropped(exchange, marketType)
 		if dropped%100 == 1 {
 			logger.OrDiscard(p.log).Warn("questdb pipeline: buffer full; dropped candle",
 				"exchange", exchange,
@@ -154,6 +254,7 @@ func (p *Pipeline) Enqueue(exchange, marketType, symbol, timeframe string, c can
 				"timeframe", timeframe,
 				"total_dropped", dropped)
 		}
+		return false, id
 	}
 }
 
@@ -292,19 +393,28 @@ func (p *Pipeline) Stop(ctx context.Context) {
 		cancel()
 	}
 	retryQueued := p.retryLen()
+	stats := p.Stats()
 	logger.OrDiscard(p.log).Info("questdb pipeline stopped",
 		"flushed", p.flushed.Load(),
 		"dropped", p.dropped.Load(),
 		"errors", p.errors.Load(),
 		"retried", p.retried.Load(),
-		"retry_queued", retryQueued)
+		"retry_queued", retryQueued,
+		"quarantined_days", stats.Quarantined,
+		"quarantine_rows", stats.QuarantineRows)
 	if retryQueued > 0 {
 		logger.OrDiscard(p.log).Error("questdb pipeline shutdown left candles unconfirmed in the cold tier",
-			"unconfirmed", retryQueued, "phase", p.Stats().BlockedPhase)
+			"unconfirmed", retryQueued, "phase", stats.BlockedPhase)
+	}
+	if stats.Quarantined > 0 {
+		logger.OrDiscard(p.log).Error("questdb pipeline shutdown left quarantined DAYs; the REST repair owns their buckets",
+			"quarantined_days", stats.Quarantined, "rows", stats.QuarantineRows)
 	}
 }
 
 // retryLen includes the unconfirmed DAY and its unsent tail, never a confirmed prefix.
+// Quarantined DAYs are excluded on purpose: they are never retried, and Stats reports them
+// separately so an operator can reconcile them through the REST repair.
 func (p *Pipeline) retryLen() int {
 	p.stateMu.Lock()
 	defer p.stateMu.Unlock()
@@ -315,7 +425,19 @@ func (p *Pipeline) retryLen() int {
 func (p *Pipeline) Stats() PipelineStats {
 	p.stateMu.Lock()
 	defer p.stateMu.Unlock()
-	return PipelineStats{Flushed: p.flushed.Load(), Dropped: p.dropped.Load(), Pending: len(p.buffer), Errors: p.errors.Load(), Retried: p.retried.Load(), RetryLen: p.pendingRows, Blocked: p.blockedPhase != "", BlockedPhase: p.blockedPhase, PendingDays: p.pendingCount}
+	return PipelineStats{
+		Flushed:        p.flushed.Load(),
+		Dropped:        p.dropped.Load(),
+		Pending:        len(p.buffer),
+		Errors:         p.errors.Load(),
+		Retried:        p.retried.Load(),
+		RetryLen:       p.pendingRows,
+		Blocked:        p.blockedPhase != "",
+		BlockedPhase:   p.blockedPhase,
+		PendingDays:    p.pendingCount,
+		Quarantined:    p.quarantineDays,
+		QuarantineRows: p.quarantineRows,
+	}
 }
 
 // flushLoop runs in a goroutine, accumulating entries and flushing on batchSize or timer.
@@ -396,7 +518,17 @@ type coldDayWrite struct {
 	target       int64
 	targetKnown  bool
 	uncertain    bool
+	// Durations of this attempt's phases (ms), recorded for the DAY-fence log only.
+	submitMs  int64
+	captureMs int64
+	applyMs   int64
 }
+
+// coldQuarantineDays bounds the quarantine list. A quarantined DAY is never resent: the REST
+// repair reconstructs its buckets from the hot tier. The list exists only so the loss stays
+// visible in Stats while the tier keeps working; oldest payloads are dropped past the bound so
+// a long repair window cannot grow memory without limit.
+const coldQuarantineDays = 4
 
 // appendDayWrites partitions AFTER the sweep has recombined keys. Equal row identities
 // keep admission order. Dates before the Unix epoch use UTC calendar days as well.
@@ -448,6 +580,7 @@ func (p *Pipeline) publishPendingWithProgress(phase string, confirmed bool) {
 	} else {
 		p.signalLocked()
 	}
+	quarantineDays, quarantineRows := p.quarantineDays, p.quarantineRows
 	p.stateMu.Unlock()
 	blocked := float64(0)
 	if phase != "" {
@@ -455,6 +588,38 @@ func (p *Pipeline) publishPendingWithProgress(phase string, confirmed bool) {
 	}
 	p.metrics.setColdPipelineBlocked(blocked)
 	p.metrics.setColdPipelinePendingRows(float64(rows))
+	// Republished on every transition, including the one that clears the phase: a quarantined
+	// DAY has left the retry path for good, so this gauge is what keeps the loss visible.
+	p.metrics.setColdPipelineQuarantined(float64(quarantineDays), float64(quarantineRows))
+}
+
+// quarantineHead removes the head DAY from the retry path and records it for visibility. A
+// quarantined DAY is NEVER resent: the REST repair owns its buckets. The flush loop is the only
+// caller, so the slice itself needs no lock; the counters Stats exposes do.
+func (p *Pipeline) quarantineHead() *coldDayWrite {
+	day := p.pendingDays[0]
+	p.pendingDays[0] = nil
+	p.pendingDays = p.pendingDays[1:]
+
+	p.stateMu.Lock()
+	p.quarantined = append(p.quarantined, day)
+	if len(p.quarantined) > coldQuarantineDays {
+		// Oldest first: the newest loss is the one an operator is most likely to reconcile.
+		p.quarantined[0] = nil
+		p.quarantined = p.quarantined[1:]
+	}
+	rows := 0
+	for _, held := range p.quarantined {
+		rows += len(held.entries)
+	}
+	p.quarantineDays = len(p.quarantined)
+	p.quarantineRows = rows
+	days, heldRows := p.quarantineDays, p.quarantineRows
+	p.stateMu.Unlock()
+	// The DAY leaves the retry path here, and cold_pipeline_blocked is about to return to 0.
+	// Publishing at the moment of the loss is what makes the loss outlive that transition.
+	p.metrics.setColdPipelineQuarantined(float64(days), float64(heldRows))
+	return day
 }
 
 // A worker turn confirms at most one DAY, including a retained predecessor.
@@ -462,6 +627,7 @@ func (p *Pipeline) publishPendingWithProgress(phase string, confirmed bool) {
 func (p *Pipeline) flushWorkerTurn(entries []candleEntry) bool {
 	ctx, cancel := context.WithTimeout(p.ctx, 30*time.Second)
 	defer cancel()
+	turnStarted := time.Now()
 	var held *Store
 	if len(entries) > 0 && len(p.pendingDays) == 0 {
 		p.noopExpected = false
@@ -483,8 +649,20 @@ func (p *Pipeline) flushWorkerTurn(entries []candleEntry) bool {
 	}
 	day := p.pendingDays[0]
 	if day.uncertain {
-		p.publishPending("UNCERTAIN")
-		return false
+		// An outcome-uncertain DAY can never be replayed, but it must not stop the tier behind
+		// it either: leaving it at the head froze the flush loop and every admission behind it.
+		p.quarantineHead()
+		p.publishPending("QUARANTINE")
+		logger.OrDiscard(p.log).Error("questdb pipeline: DAY quarantined; it will not be resent",
+			"day", time.UnixMilli(day.entries[0].Candle.Timestamp).UTC().Format("2006-01-02"),
+			"rows", len(day.entries),
+			"quarantined_days", p.Stats().Quarantined,
+			"remaining_days", len(p.pendingDays))
+		if len(p.pendingDays) == 0 {
+			// Quarantine is not a fence: clear the phase so the channel keeps being drained.
+			p.publishPendingWithProgress("", true)
+		}
+		return true
 	}
 	if held == nil && p.noopExpected {
 		if q, ok := p.store.(*Store); ok {
@@ -528,6 +706,7 @@ func (p *Pipeline) flushWorkerTurn(entries []candleEntry) bool {
 		}
 		noopRows = 0
 	}
+	day.submitMs, day.captureMs, day.applyMs = 0, 0, 0
 	plan := &coldDayPlan{days: []*coldDayWrite{day}}
 	var phase string
 	var err error
@@ -540,14 +719,8 @@ func (p *Pipeline) flushWorkerTurn(entries []candleEntry) bool {
 		p.errors.Add(1)
 		p.retried.Add(int64(len(day.entries)))
 		p.publishPending(phase)
-		logger.OrDiscard(p.log).Error("questdb pipeline: DAY fenced",
-			"phase", phase,
-			"day", time.UnixMilli(day.entries[0].Candle.Timestamp).UTC().Format("2006-01-02"),
-			"rows", len(day.entries),
-			"remaining_days", len(p.pendingDays),
-			"target_known", day.targetKnown,
-			"target", day.target,
-			"error", err)
+		p.recordColdDayFence(phase, err)
+		p.logColdDayFence(phase, day, err, time.Since(turnStarted))
 		return false
 	}
 	if plan.current() == nil {
@@ -616,25 +789,31 @@ func (p *Pipeline) flushBatchesWithContext(ctx context.Context, entries []candle
 	p.pendingDays = appendDayWrites(p.pendingDays, entries)
 	// A retry in progress retains the previous error until visibility is confirmed.
 	p.publishPending(p.Stats().BlockedPhase)
+	quarantined := false
 	for len(p.pendingDays) > 0 {
 		day := p.pendingDays[0]
 		if day.uncertain {
-			p.publishPending("UNCERTAIN")
-			return
+			// Shutdown must not spend its bounded budget replaying an unknown outcome, nor
+			// let it hide the DAYs behind it: quarantine it and try the next one.
+			p.quarantineHead()
+			quarantined = true
+			logger.OrDiscard(p.log).Error("questdb pipeline: DAY quarantined; it will not be resent",
+				"day", time.UnixMilli(day.entries[0].Candle.Timestamp).UTC().Format("2006-01-02"),
+				"rows", len(day.entries),
+				"quarantined_days", p.Stats().Quarantined,
+				"remaining_days", len(p.pendingDays))
+			p.publishPending("QUARANTINE")
+			continue
 		}
+		day.submitMs, day.captureMs, day.applyMs = 0, 0, 0
+		attemptStarted := time.Now()
 		phase, err := applyColdDay(ctx, p.store, day)
 		if err != nil {
 			p.errors.Add(1)
 			p.retried.Add(int64(len(day.entries)))
 			p.publishPending(phase)
-			logger.OrDiscard(p.log).Error("questdb pipeline: DAY fenced",
-				"phase", phase,
-				"day", time.UnixMilli(day.entries[0].Candle.Timestamp).UTC().Format("2006-01-02"),
-				"rows", len(day.entries),
-				"remaining_days", len(p.pendingDays),
-				"target_known", day.targetKnown,
-				"target", day.target,
-				"error", err)
+			p.recordColdDayFence(phase, err)
+			p.logColdDayFence(phase, day, err, time.Since(attemptStarted))
 			return
 		}
 		noopRows := countColdNoopRows(day)
@@ -645,6 +824,10 @@ func (p *Pipeline) flushBatchesWithContext(ctx context.Context, entries []candle
 		// Release only confirmed rows. A later failure must not replay this prefix.
 		p.pendingDays[0] = nil
 		p.pendingDays = p.pendingDays[1:]
+		p.publishPendingWithProgress("", true)
+	}
+	if quarantined {
+		// The quarantine list is not a fence; the final turn reports a clean phase.
 		p.publishPendingWithProgress("", true)
 	}
 }
@@ -719,6 +902,7 @@ func applyColdDayUncoordinated(ctx context.Context, store coldBatchWriter, day *
 	if day.uncertain {
 		return "UNCERTAIN", &candle.ColdWriteUncertainError{Err: errors.New("reconciliation required before replay")}
 	}
+	day.submitMs, day.captureMs, day.applyMs = 0, 0, 0
 	barrier, hasBarrier := store.(candle.ColdStoreApplyBarrier)
 	phase := "SUBMIT"
 	if day.acknowledged {
@@ -744,7 +928,9 @@ func applyColdDayUncoordinated(ctx context.Context, store coldBatchWriter, day *
 		if len(groups) == 0 {
 			return "NOOP_UNGUARDED", fmt.Errorf("cold no-op DAY requires a held WAL proof")
 		}
+		started := time.Now()
 		err = store.WriteBatches(ctx, groups)
+		day.submitMs = time.Since(started).Milliseconds()
 		if err == nil {
 			day.acknowledged = true
 		} else {
@@ -758,12 +944,16 @@ func applyColdDayUncoordinated(ctx context.Context, store coldBatchWriter, day *
 	if err == nil && hasBarrier {
 		phase = "CAPTURE"
 		if !day.targetKnown {
+			started := time.Now()
 			day.target, err = barrier.CaptureApplyTarget(ctx)
+			day.captureMs = time.Since(started).Milliseconds()
 			day.targetKnown = err == nil
 		}
 		if err == nil {
 			phase = "APPLY"
+			started := time.Now()
 			err = barrier.WaitApplied(ctx, day.target)
+			day.applyMs = time.Since(started).Milliseconds()
 		}
 	}
 	return phase, err

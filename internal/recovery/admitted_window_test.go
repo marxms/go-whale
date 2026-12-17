@@ -121,7 +121,8 @@ func TestAdmittedWindowSurvivesDeferredRetry(t *testing.T) {
 			case "validation":
 				f.partialNext = 1
 			case "budget":
-				m.budget = newRESTBudget(1, 1)
+				// Burst 8 leaves a usable surplus above the 25% priority reserve.
+				m.budget = newRESTBudget(1, 8)
 				m.budget.tokens = 0
 			case "circuit":
 				cb := m.cb.(*SimpleCircuitBreaker)
@@ -131,17 +132,34 @@ func TestAdmittedWindowSurvivesDeferredRetry(t *testing.T) {
 			if ok, missing := m.validator.Validate(context.Background(), "binance", "future", "BTC/USDT", "5m", start, candle.BucketTimestamp(time.Now().UnixMilli(), "5m")); ok || missing != 2 {
 				t.Fatalf("failed attempt unexpectedly repaired window: ok=%v missing=%d", ok, missing)
 			}
-			m.budget.tokens = 1
+			// Refill the bucket: the retry is BULK work, so it can only spend tokens above the
+			// priority reserve; a single token would correctly stay denied.
+			m.budget.tokens = m.budget.burst
 			m.cb.RecordSuccess("binance:future")
-			m.retry.(*MemoryRetryScheduler).processReadyOnce(time.Now().Add(RetryMaxDelay + time.Second))
-			select {
-			case retry := <-m.queue.Read():
-				if retry.RetryAttempt != 5 {
-					t.Fatalf("retry budget reset: %+v", retry)
+			if cause == "budget" {
+				// BACKPRESSURE: no fetch was made, so the whole job waits on the delayed lane
+				// with the SAME attempt; it never becomes a retry-scheduler entry.
+				if len(m.delayed) != 1 {
+					t.Fatalf("budget deferral parked %d jobs, want 1", len(m.delayed))
 				}
-				m.process(t.Context(), 0, retry)
-			default:
-				t.Fatal("failed attempt did not return to worker queue")
+				deferred := m.delayed[0].job
+				m.delayed = nil
+				if deferred.RetryAttempt != 4 {
+					t.Fatalf("budget deferral advanced the attempt: %+v", deferred)
+				}
+				deferred.Delay = 0
+				m.process(t.Context(), 0, deferred)
+			} else {
+				m.retry.(*MemoryRetryScheduler).processReadyOnce(time.Now().Add(RetryMaxDelay + time.Second))
+				select {
+				case retry := <-m.queue.Read():
+					if retry.RetryAttempt != 5 {
+						t.Fatalf("retry budget reset: %+v", retry)
+					}
+					m.process(t.Context(), 0, retry)
+				default:
+					t.Fatal("failed attempt did not return to worker queue")
+				}
 			}
 			assertWindowRepaired(t, m, f, start, head)
 		})

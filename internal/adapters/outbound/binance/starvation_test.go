@@ -39,16 +39,14 @@ func staleAllPartitions(c *SDKClient, partitions, perPartition int, ageMs int64)
 // stale AND the process was just descheduled, the staleness is CPU starvation, not
 // stream death — the reconnect must be suppressed (don't storm a starved box, O4).
 func TestStarvationInterlockSuppressesAllStaleReconnect(t *testing.T) {
-	c := &SDKClient{combinedURLConnectEnabled: true, livenessLedgerEnabled: true, ledger: health.New(), reconnectCh: make(chan string, 1), heartbeat: &starvationHeartbeat{}}
+	c := &SDKClient{combinedURLConnectEnabled: true, livenessLedgerEnabled: true, ledger: health.New(), reconnectQueue: newReconnectQueue(), heartbeat: &starvationHeartbeat{}}
 	staleAllPartitions(c, 2, 6, livenessStaleThresholdMs+10_000)
 	c.heartbeat.markStarved(time.Now().UnixMilli())
 
 	c.checkPartitionLiveness()
 
-	select {
-	case <-c.reconnectCh:
-		t.Fatal("reconnect must be SUPPRESSED when all-partition staleness coincides with process starvation")
-	default:
+	if req, ok := c.reconnectQueue.take(); ok {
+		t.Fatalf("reconnect must be SUPPRESSED when all-partition staleness coincides with process starvation: %+v", req)
 	}
 }
 
@@ -56,7 +54,7 @@ func TestStarvationInterlockSuppressesAllStaleReconnect(t *testing.T) {
 // proves the process IS scheduled, so a dead partition is genuine and reconnects
 // even while the starvation flag is set.
 func TestStarvationInterlockReconnectsWithFreshSibling(t *testing.T) {
-	c := &SDKClient{combinedURLConnectEnabled: true, livenessLedgerEnabled: true, ledger: health.New(), reconnectCh: make(chan string, 1), heartbeat: &starvationHeartbeat{}}
+	c := &SDKClient{combinedURLConnectEnabled: true, livenessLedgerEnabled: true, ledger: health.New(), reconnectQueue: newReconnectQueue(), heartbeat: &starvationHeartbeat{}}
 	now := time.Now().UnixMilli()
 	for i := 0; i < 6; i++ {
 		s := fmt.Sprintf("D%d", i)
@@ -72,9 +70,7 @@ func TestStarvationInterlockReconnectsWithFreshSibling(t *testing.T) {
 
 	c.checkPartitionLiveness()
 
-	select {
-	case <-c.reconnectCh:
-	default:
+	if _, ok := c.reconnectQueue.take(); !ok {
 		t.Fatal("a dead partition with a fresh sibling must reconnect despite the starvation flag")
 	}
 }
@@ -82,14 +78,12 @@ func TestStarvationInterlockReconnectsWithFreshSibling(t *testing.T) {
 // TestStarvationInterlockReconnectsAllStaleWhenNotStarved: all partitions dead with
 // a scheduled process (e.g. a real network drop) is genuine — reconnect.
 func TestStarvationInterlockReconnectsAllStaleWhenNotStarved(t *testing.T) {
-	c := &SDKClient{combinedURLConnectEnabled: true, livenessLedgerEnabled: true, ledger: health.New(), reconnectCh: make(chan string, 1), heartbeat: &starvationHeartbeat{}}
+	c := &SDKClient{combinedURLConnectEnabled: true, livenessLedgerEnabled: true, ledger: health.New(), reconnectQueue: newReconnectQueue(), heartbeat: &starvationHeartbeat{}}
 	staleAllPartitions(c, 2, 6, livenessStaleThresholdMs+10_000)
 
 	c.checkPartitionLiveness()
 
-	select {
-	case <-c.reconnectCh:
-	default:
+	if _, ok := c.reconnectQueue.take(); !ok {
 		t.Fatal("all partitions dead without starvation must reconnect")
 	}
 }

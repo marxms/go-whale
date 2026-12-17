@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
 # Images are pinned by tag and manifest-list digest. The digests were verified
-# with `docker buildx imagetools inspect` on 2026-11-05.
-FROM golang:1.26.10-bookworm@sha256:5de7c99eb78ca5e515a4c340235d0955ec5964a5071c492c15503d7c267da473 AS build
+# with `docker buildx imagetools inspect` on 2026-11-05; the golang base was
+# re-verified for 1.26.12 on 2026-12-15.
+FROM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS build
 
 ARG VERSION=0.1.0
 ARG COMMIT=unknown

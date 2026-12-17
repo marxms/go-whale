@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,12 +23,29 @@ const (
 	DefaultWorkers      = 10
 	DefaultQueueSize    = 8224
 	DefaultPendingLimit = 8224
-	DefaultFetchTimeout = 30 * time.Second
+	// DefaultPriorityWorkers is the share of the pool dedicated to the priority lane. The
+	// lane carries the bounded window batches (large holes) and the targeted settles; the
+	// bulk lane carries the reconnect sweeps, whose per-job delay sleeps INSIDE the worker.
+	// Sharing one pool let a sweep flood park every worker in that sleep while the large-hole
+	// batches sat queued with failed=0 (measured: XOM/USDBRL, 20+ minutes).
+	DefaultPriorityWorkers = 3
+	DefaultFetchTimeout    = 30 * time.Second
+	// DefaultWriteTimeout bounds the COLD admission of a backfill, separate from the fetch.
+	// A repair window of seven days of 5m is ~2000 buckets; at the pipeline's drain rate
+	// that does not fit the 30s fetch budget, and sharing one deadline made every deep
+	// repair abort after admitting the first candles. The write gets its own, longer budget;
+	// the pipeline still fails fast on its own no-progress guard when the store is dead.
+	DefaultWriteTimeout = 15 * time.Minute
 	DefaultMinDelay     = 2 * time.Second
+	// DefaultMaxDelay is the ceiling of the per-job start delay. It used to be 30s, which
+	// serialized a boot sweep of ~450 jobs into ~22 minutes of workers SLEEPING (measured:
+	// all 10 workers parked in process's delay select), holding the few large-hole batches
+	// behind them. The REST budget is what actually paces the venue; the delay only needs to
+	// avoid a same-instant burst.
 	// TargetedSettleDelay is the wait before fetching a bucket that has just closed, so the
 	// exchange's kline has settled before we adopt it as authoritative.
 	TargetedSettleDelay  = 15 * time.Second
-	DefaultMaxDelay      = 30 * time.Second
+	DefaultMaxDelay      = 5 * time.Second
 	DefaultDelayFraction = 0.8
 	DefaultPromoteBatch  = 128
 	RetryInitialDelay    = 5 * time.Second
@@ -34,6 +53,20 @@ const (
 	RetryBackoffFactor   = 2.0
 	RetryMaxAttempts     = 12
 	RetryAlertThreshold  = 10 * time.Minute
+
+	// budgetDeferralDelay is how long a job waits when the aggregate REST budget is exhausted.
+	// It is BACKPRESSURE, not a retry: no fetch was made, so the attempt must not move toward
+	// RetryMaxAttempts while the boot sweep drains the budget.
+	budgetDeferralDelay = RetryInitialDelay
+	// budgetWarnWindow is the per-identity interval for the deferral WARN; repeats go to Debug.
+	// The metric still counts every deferral.
+	budgetWarnWindow = time.Minute
+	// validationWarnWindow is the per-symbol/flow interval for the targeted-validation WARN;
+	// repeats go to Debug while the counter and projection still record every failure.
+	validationWarnWindow = time.Minute
+	// budgetWarnCap bounds the rate-limit state. At the cap, expired entries are pruned; if none
+	// expired the map is cleared (an extra WARN is harmless, an unbounded map is not).
+	budgetWarnCap = 4096
 )
 
 // reconnectGapMaterialityFraction gates per-timeframe recovery: the gap must span at least
@@ -43,33 +76,67 @@ const reconnectGapMaterialityFraction = 0.10
 
 // Manager orchestrates gap recovery using extracted subsystems.
 type Manager struct {
-	queue           *CoalescingQueue
-	clientPool      ClientPool
-	cb              CircuitBreaker
-	retry           RetryScheduler
-	writer          StorageWriter
-	validator       Validator
-	candlesVal      CandlesValidator
-	filler          GapFiller
-	exchangeFillers map[string]GapFiller // per-exchange strategy
-	targetedMu      sync.Mutex
-	targetedSeen    map[string]int64 // key -> last bucket enqueued, one per symbol/timeframe
-	provider        LatestTimestampProvider
+	queue            *CoalescingQueue
+	clientPool       ClientPool
+	cb               CircuitBreaker
+	retry            RetryScheduler
+	writer           StorageWriter
+	validator        Validator
+	candlesVal       CandlesValidator
+	filler           GapFiller
+	exchangeFillers  map[string]GapFiller // per-exchange strategy
+	targetedMu       sync.Mutex
+	targetedSeen     map[string]int64 // key -> last bucket enqueued, one per symbol/timeframe
+	confirmedSeen    map[string]struct{}
+	closedRepairSeen map[string]struct{}
+	reproofSeen      map[string]struct{}
+	provider         LatestTimestampProvider
+
+	// emptyMu guards the spans the venue CONFIRMED it has no data for. A gap that the
+	// exchange answers with zero candles (a weekend on a tokenized stock, a halt) is not a
+	// hole to retry forever: without this mark the completeness scan re-enqueues it every
+	// cycle and the repair burns REST weight on data that does not exist.
+	emptyMu      sync.Mutex
+	emptyBuckets map[string]emptyMark // key -> observations
+
+	// delayed holds jobs whose START is scheduled in the future. Sleeping inside the worker
+	// for a settle delay parked the whole pool: ~500 just-closed buckets per scan × 15s
+	// occupied every worker and the large-hole batches sat queued behind them. The delay is
+	// queue-level now; a worker never sleeps on it.
+	delayedMu sync.Mutex
+	delayed   []delayedJob
+
+	// budgetWarnMu guards the per-identity deferral WARN rate limiter. A saturated boot sweep can
+	// defer the same identity many times per second; the metric counts them all, the log must not.
+	budgetWarnMu   sync.Mutex
+	budgetWarnedAt map[string]time.Time
+
+	// validationWarnMu guards the per-symbol/flow rate limiter for targeted-validation WARNs.
+	// Every failure still increments the counter and updates projection state; repeat WARNs for
+	// the same flow within the window go to Debug.
+	validationWarnMu   sync.Mutex
+	validationWarnedAt map[string]time.Time
+
+	// reproofSettleDelay spaces the two INLINE operator-proof reads. Defaults to
+	// inlineReproofSettleDelay; tests shorten it.
+	reproofSettleDelay time.Duration
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	enqueued  atomic.Uint64
-	processed atomic.Uint64
-	dropped   atomic.Uint64
-	errors    atomic.Uint64
-	backlogHW atomic.Uint64
+	enqueued   atomic.Uint64
+	processed  atomic.Uint64
+	dropped    atomic.Uint64
+	errors     atomic.Uint64
+	backlogHW  atomic.Uint64
+	reproofSeq atomic.Uint64
 
 	log *slog.Logger
 
-	maxWorkers int
-	tfReg      *candle.TimeframeRegistry
+	maxWorkers      int
+	priorityWorkers int
+	tfReg           *candle.TimeframeRegistry
 
 	// No-progress breaker and aggregate REST budget; both are always active.
 	breaker *noProgressBreaker
@@ -80,7 +147,12 @@ type Manager struct {
 }
 
 // SetMetrics injects the observability port. The composition root calls it before Start.
-func (m *Manager) SetMetrics(metrics Metrics) { m.metrics = metrics }
+func (m *Manager) SetMetrics(metrics Metrics) {
+	m.metrics = metrics
+	if scheduler, ok := m.retry.(interface{ SetMetrics(Metrics) }); ok {
+		scheduler.SetMetrics(metrics)
+	}
+}
 
 // NewManager creates a Manager with all subsystems wired.
 func NewManager(store StorageWriter, maxWorkers int, tfReg *candle.TimeframeRegistry, logs ...*slog.Logger) *Manager {
@@ -90,23 +162,25 @@ func NewManager(store StorageWriter, maxWorkers int, tfReg *candle.TimeframeRegi
 	log := logger.OrDiscard(logs...)
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
-		queue:           NewCoalescingQueue(DefaultQueueSize, DefaultPendingLimit),
-		clientPool:      NewLazyClientPool(nil, log),
-		cb:              NewSimpleCircuitBreaker(log),
-		retry:           NewMemoryRetryScheduler(log),
-		writer:          store,
-		validator:       NewRedisValidator(store, log),
-		candlesVal:      DefaultCandlesValidator{},
-		filler:          NewNoOpFiller(log), // safe fallback until SetFiller/SetFillerForExchange
-		exchangeFillers: make(map[string]GapFiller),
-		targetedSeen:    make(map[string]int64),
-		ctx:             ctx,
-		cancel:          cancel,
-		maxWorkers:      maxWorkers,
-		tfReg:           tfReg,
-		breaker:         newNoProgressBreaker(DefaultNoProgressK, DefaultNoProgressBackoff, DefaultFreshnessGraceMs),
-		budget:          newRESTBudget(DefaultRESTBudgetPerSec, DefaultRESTBudgetBurst),
-		log:             log,
+		queue:              NewCoalescingQueue(DefaultQueueSize, DefaultPendingLimit),
+		clientPool:         NewLazyClientPool(nil, log),
+		cb:                 NewSimpleCircuitBreaker(log),
+		retry:              NewMemoryRetryScheduler(log),
+		writer:             store,
+		validator:          NewRedisValidator(store, log),
+		candlesVal:         DefaultCandlesValidator{},
+		filler:             NewNoOpFiller(log), // safe fallback until SetFiller/SetFillerForExchange
+		exchangeFillers:    make(map[string]GapFiller),
+		targetedSeen:       make(map[string]int64),
+		ctx:                ctx,
+		cancel:             cancel,
+		maxWorkers:         maxWorkers,
+		priorityWorkers:    defaultPriorityWorkers(maxWorkers),
+		tfReg:              tfReg,
+		breaker:            newNoProgressBreaker(DefaultNoProgressK, DefaultNoProgressBackoff, DefaultFreshnessGraceMs),
+		budget:             newRESTBudget(DefaultRESTBudgetPerSec, DefaultRESTBudgetBurst),
+		reproofSettleDelay: inlineReproofSettleDelay,
+		log:                log,
 	}
 	// Wire the retry scheduler back into the worker pipeline so deferred jobs are retried
 	// rather than logged and dropped.
@@ -118,18 +192,22 @@ func NewManager(store StorageWriter, maxWorkers int, tfReg *candle.TimeframeRegi
 // count so RetryMaxAttempts is honored. The whole-symbol job re-reconciles all timeframes.
 func (m *Manager) reenqueueRetryJob(rj BackfillRetryJob) {
 	job := RecoveryJob{
-		ExchangeID:     rj.ExchangeID,
-		MarketType:     rj.MarketType,
-		Symbol:         rj.Symbol,
-		DisconnectTime: time.Now(),
-		ReconnectTime:  time.Now(),
-		RetryAttempt:   rj.Attempt,
-		window:         rj.window,
+		ExchangeID:       rj.ExchangeID,
+		MarketType:       rj.MarketType,
+		Symbol:           rj.Symbol,
+		DisconnectTime:   time.Now(),
+		ReconnectTime:    time.Now(),
+		RetryAttempt:     rj.Attempt,
+		window:           rj.window,
+		Priority:         rj.Priority,
+		LastFailureCause: rj.LastFailureCause,
+		LastAttemptAt:    rj.LastAttemptAt,
 	}
 	if job.window.startMs > 0 {
 		job.DisconnectTime = time.UnixMilli(job.window.startMs)
 		job.ReconnectTime = job.DisconnectTime.Add(job.window.gapDuration)
 	}
+	job.BoundedWindow = rj.BoundedWindow
 	// A targeted repair stays targeted across the retry: the generic rebuild sets both times
 	// to now, making the materiality gate skip every timeframe and the attempts no-ops.
 	if rj.TargetedBucket > 0 && rj.TargetedTimeframe != "" {
@@ -184,10 +262,18 @@ func (m *Manager) Start(ctx context.Context) {
 
 	for i := 0; i < m.maxWorkers; i++ {
 		m.wg.Add(1)
-		go m.worker(runCtx, i)
+		// The first priorityWorkers serve the priority lane EXCLUSIVELY: a bounded batch
+		// must run even while every bulk worker sleeps on a reconnect sweep's delay.
+		go m.worker(runCtx, i, i < m.priorityWorkers)
 	}
 	m.retry.Start(runCtx)
-	logger.OrDiscard(m.log).Info("gap recovery manager started", "workers", m.maxWorkers)
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		m.delayedLoop(runCtx)
+	}()
+	logger.OrDiscard(m.log).Info("gap recovery manager started",
+		"workers", m.maxWorkers, "priority_workers", m.priorityWorkers)
 }
 
 // Stop cancels workers and closes shared resources.
@@ -245,6 +331,17 @@ func (m *Manager) EnqueueTargetedBucket(exchangeID, marketType, symbol, timefram
 	m.targetedSeen[seenKey] = bucketOpenTime
 	m.targetedMu.Unlock()
 	at := time.UnixMilli(bucketOpenTime)
+	// A bucket that closed long ago is already settled; the settle grace exists for the one
+	// that JUST closed. Applying it to every historical repair turned 1300 exact buckets into
+	// 30+ minutes of worker sleep. The age is measured from the CLOSE, not the open.
+	delay := TargetedSettleDelay
+	if tfMs, ok := candle.ParseTimeframeMs(timeframe); ok {
+		// "Just closed" means the close is at most one bucket old: the newest closed bucket is
+		// always within the current interval of its close, whatever the wall-clock phase.
+		if closedAt := at.Add(time.Duration(tfMs) * time.Millisecond); time.Since(closedAt) > time.Duration(tfMs)*time.Millisecond+2*TargetedSettleDelay {
+			delay = 0
+		}
+	}
 	job := RecoveryJob{
 		ExchangeID:     exchangeID,
 		MarketType:     marketType,
@@ -254,9 +351,10 @@ func (m *Manager) EnqueueTargetedBucket(exchangeID, marketType, symbol, timefram
 		// Not DefaultMinDelay: a just-closed kline settles for up to ~5s, and fetching earlier
 		// installed a value shorter than the live reconstruction. Must stay at or above
 		// candle.KlineSettleGraceMs, or the authority guard rejects every record.
-		Delay:             TargetedSettleDelay,
+		Delay:             delay,
 		TargetedTimeframe: timeframe,
 		TargetedBucket:    bucketOpenTime,
+		Priority:          true,
 	}
 	res := m.queue.EnqueuePriority(job)
 	if res == enqueueResultQueued {
@@ -276,8 +374,215 @@ func (m *Manager) EnqueueTargetedBucket(exchangeID, marketType, symbol, timefram
 	m.updateBacklogHW()
 }
 
+// EnqueueConfirmation asks for the SECOND, independent REST read of a bucket the first repair
+// left marked incomplete.
+//
+// The rule it serves is candle.UnionSeedInto's: a mark clears only when a later settled record
+// started its request after the first response arrived and measures the same bucket exactly. This
+// is why the job always carries TargetedSettleDelay — an old bucket gets no reduced delay, because
+// independence is measured from the first RESPONSE, not from the bucket close.
+//
+// ONE PER MARKED BUCKET PER EPISODE. A bucket closes once and is never reopened, so a process-
+// lifetime key is the correct bound; the mark can only be raised once per bucket. The read is
+// idempotent and uses the same REST budget and filler as every other targeted repair.
+func (m *Manager) EnqueueConfirmation(exchangeID, marketType, symbol, timeframe string, bucketOpenTime int64) {
+	if bucketOpenTime <= 0 {
+		return
+	}
+	seenKey := exchangeID + ":" + marketType + "|" + market.NormalizeSymbol(symbol) + "|" + timeframe + "|" + strconv.FormatInt(bucketOpenTime, 10)
+	m.targetedMu.Lock()
+	if m.confirmedSeen == nil {
+		m.confirmedSeen = make(map[string]struct{})
+	}
+	if _, ok := m.confirmedSeen[seenKey]; ok {
+		m.targetedMu.Unlock()
+		m.dropped.Add(1)
+		return
+	}
+	if len(m.confirmedSeen) >= 8192 {
+		clear(m.confirmedSeen)
+	}
+	m.confirmedSeen[seenKey] = struct{}{}
+	m.targetedMu.Unlock()
+
+	at := time.UnixMilli(bucketOpenTime)
+	job := RecoveryJob{
+		ExchangeID:        exchangeID,
+		MarketType:        marketType,
+		Symbol:            symbol,
+		DisconnectTime:    at,
+		ReconnectTime:     at,
+		Delay:             TargetedSettleDelay,
+		TargetedTimeframe: timeframe,
+		TargetedBucket:    bucketOpenTime,
+		Confirmation:      true,
+		Priority:          true,
+	}
+	res := m.queue.EnqueuePriority(job)
+	if res == enqueueResultQueued {
+		m.enqueued.Add(1)
+	} else {
+		m.dropped.Add(1)
+	}
+	logger.OrDiscard(m.log).Debug("gap recovery confirmation read enqueued",
+		"exchange", exchangeID,
+		"market_type", marketType,
+		"timeframe", timeframe,
+		"bucket", bucketOpenTime,
+		"result", res)
+	m.queue.Promote(DefaultPromoteBatch)
+	m.updateBacklogHW()
+}
+
+// EnqueueClosedBucketRepair asks for a targeted post-close read of a bucket that CLOSED carrying a
+// mark.
+//
+// A bucket marked while it was OPEN normally gets a targeted repair then, but that read lands on
+// an open bucket: the snapshot merge is non-authoritative and asks for no confirmation, so the
+// mark survives. When the bucket closes it can finally be proven, and this request is what makes
+// that happen — the first settled read keeps the mark and the existing closed-path confirmation
+// schedules the second, which clears it and rebuilds the ancestors.
+//
+// THE PHASE KEY IS DISTINCT (`|postclose`). The open-bucket enqueue for the same bucket already
+// owns its normal key, and reusing it would suppress exactly the request that is needed after the
+// close. One per bucket per process: a bucket closes once. The read reuses the normal targeted
+// path, so it shares the filler, the REST budget, the priority lane and the existing retry policy.
+func (m *Manager) EnqueueClosedBucketRepair(exchangeID, marketType, symbol, timeframe string, bucketOpenTime int64) {
+	if bucketOpenTime <= 0 {
+		return
+	}
+	seenKey := exchangeID + ":" + marketType + "|" + market.NormalizeSymbol(symbol) + "|" + timeframe + "|" + strconv.FormatInt(bucketOpenTime, 10) + "|postclose"
+	m.targetedMu.Lock()
+	if m.closedRepairSeen == nil {
+		m.closedRepairSeen = make(map[string]struct{})
+	}
+	if _, ok := m.closedRepairSeen[seenKey]; ok {
+		m.targetedMu.Unlock()
+		m.dropped.Add(1)
+		return
+	}
+	if len(m.closedRepairSeen) >= 8192 {
+		clear(m.closedRepairSeen)
+	}
+	m.closedRepairSeen[seenKey] = struct{}{}
+	m.targetedMu.Unlock()
+
+	at := time.UnixMilli(bucketOpenTime)
+	job := RecoveryJob{
+		ExchangeID:     exchangeID,
+		MarketType:     marketType,
+		Symbol:         symbol,
+		DisconnectTime: at,
+		ReconnectTime:  at,
+		// The bucket just closed; the exchange kline needs the settle window before it can be
+		// authoritative. This delay is what makes the first read pass IsAuthoritativeClosedTotal.
+		Delay:             TargetedSettleDelay,
+		TargetedTimeframe: timeframe,
+		TargetedBucket:    bucketOpenTime,
+		Priority:          true,
+	}
+	res := m.queue.EnqueuePriority(job)
+	if res == enqueueResultQueued {
+		m.enqueued.Add(1)
+	} else {
+		m.dropped.Add(1)
+	}
+	logger.OrDiscard(m.log).Debug("gap recovery post-close repair enqueued",
+		"exchange", exchangeID,
+		"market_type", marketType,
+		"timeframe", timeframe,
+		"bucket", bucketOpenTime,
+		"result", res)
+	m.queue.Promote(DefaultPromoteBatch)
+	m.updateBacklogHW()
+}
+
+// RequestReproof enqueues exactly one operator-requested targeted repair for a bucket the engine
+// still retains, bypassing the normal targeted/confirmation dedupe for THIS request.
+//
+// Re-proving a stuck bucket is an explicit operator action: the open-bucket key (targetedSeen) and
+// the confirmation key (confirmedSeen) may both already name this bucket, and the whole point is
+// that those attempts did not settle it. The request therefore gets its own operator-phase key
+// (per request), so it is never silently swallowed by an earlier attempt; a second explicit
+// action is a new phase and enqueues again. It ALSO frees the normal confirmation phase for the
+// bucket: an earlier failed/diverged confirmation would otherwise drop the re-proof's first-read
+// confirmation and the mark would never reach the second read. The job itself is an ordinary
+// targeted repair: the settle delay, filler, budget and confirmation path are the existing ones,
+// and a genuine failure uses the normal retry policy. No loop, no new state outside the bounded
+// phase maps.
+func (m *Manager) RequestReproof(exchange, marketType, symbol, timeframe string, bucket int64, reason string) (bool, error) {
+	if err := validateReproofTarget(exchange, marketType, symbol, timeframe, bucket); err != nil {
+		return false, err
+	}
+
+	internalSymbol := market.NormalizeSymbol(symbol)
+	// Per-request operator phase: the sequence makes the key unique, so an earlier normal enqueue
+	// (or an earlier operator request) cannot suppress THIS one. The map is bounded like the other
+	// phase maps; the sequence is process-local and monotonic.
+	seenKey := exchange + ":" + marketType + "|" + internalSymbol + "|" + timeframe + "|" +
+		strconv.FormatInt(bucket, 10) + "|reproof|" + strconv.FormatUint(m.reproofSeq.Add(1), 10)
+	m.targetedMu.Lock()
+	if m.reproofSeen == nil {
+		m.reproofSeen = make(map[string]struct{})
+	}
+	if len(m.reproofSeen) >= 8192 {
+		clear(m.reproofSeen)
+	}
+	m.reproofSeen[seenKey] = struct{}{}
+	// FREE THE NORMAL CONFIRMATION PHASE FOR THIS BUCKET. An earlier attempt (the boot's) may
+	// already have requested the confirmation for this bucket and failed or diverged. Its
+	// confirmedSeen key would make the re-proof's FIRST-read confirmation a silent no-op, so the
+	// mark would never reach the second independent read. The operator request is the only thing
+	// that frees it; if the freed confirmation diverges again, the next request frees it again.
+	delete(m.confirmedSeen, exchange+":"+marketType+"|"+internalSymbol+"|"+timeframe+"|"+strconv.FormatInt(bucket, 10))
+	m.targetedMu.Unlock()
+
+	at := time.UnixMilli(bucket)
+	job := RecoveryJob{
+		ExchangeID:        exchange,
+		MarketType:        marketType,
+		Symbol:            internalSymbol,
+		DisconnectTime:    at,
+		ReconnectTime:     at,
+		Delay:             TargetedSettleDelay,
+		TargetedTimeframe: timeframe,
+		TargetedBucket:    bucket,
+		Priority:          true,
+	}
+	res := m.queue.EnqueuePriority(job)
+	enqueued := res == enqueueResultQueued
+	if enqueued {
+		m.enqueued.Add(1)
+	} else {
+		m.dropped.Add(1)
+	}
+	logger.OrDiscard(m.log).Debug("gap recovery operator reproof enqueued",
+		"exchange", exchange,
+		"market_type", marketType,
+		"symbol", internalSymbol,
+		"timeframe", timeframe,
+		"bucket", bucket,
+		"reason", reason,
+		"result", res)
+	m.queue.Promote(DefaultPromoteBatch)
+	m.updateBacklogHW()
+	return enqueued, nil
+}
+
 // EnqueueBatch admits a recovery window for all supplied symbols of an exchange.
 func (m *Manager) EnqueueBatch(exchangeID, marketType string, symbols []string, disconnectTime, reconnectTime time.Time) {
+	m.enqueueBatch(exchangeID, marketType, symbols, disconnectTime, reconnectTime, false)
+}
+
+// EnqueueBoundedBatch admits a window whose END is named by measurement. The fetch stops at
+// reconnectTime instead of running to now; this is the completeness repair's path, where the
+// gap is known and re-reading the present tail on every attempt is what kept a multi-day block
+// from ever being reached.
+func (m *Manager) EnqueueBoundedBatch(exchangeID, marketType string, symbols []string, disconnectTime, reconnectTime time.Time) {
+	m.enqueueBatch(exchangeID, marketType, symbols, disconnectTime, reconnectTime, true)
+}
+
+func (m *Manager) enqueueBatch(exchangeID, marketType string, symbols []string, disconnectTime, reconnectTime time.Time, bounded bool) {
 	if len(symbols) == 0 {
 		return
 	}
@@ -294,6 +599,9 @@ func (m *Manager) EnqueueBatch(exchangeID, marketType string, symbols []string, 
 		"exchange", exchangeID,
 		"market_type", marketType,
 		"symbols", len(symbols),
+		// The sample is bounded: a fleet sweep names a few, a single-symbol repair names
+		// itself. Without it a missing window for one symbol was invisible in the log.
+		"symbols_sample", sampleSymbols(symbols, 3),
 		"gap", gapDuration.Round(time.Second),
 		"delay", delay)
 
@@ -306,9 +614,22 @@ func (m *Manager) EnqueueBatch(exchangeID, marketType string, symbols []string, 
 			DisconnectTime: disconnectTime,
 			ReconnectTime:  reconnectTime,
 			Delay:          delay,
+			BoundedWindow:  bounded,
 			window:         recoveryWindow{startMs: disconnectTime.UnixMilli(), gapDuration: gapDuration},
 		}
-		switch m.queue.Enqueue(job) {
+		var res EnqueueResult
+		if bounded {
+			// A measured window is rare and important; the reconnect sweep feeds the bulk
+			// FIFO continuously and kept the large-hole batches at the tail forever
+			// (measured: SNX 227 unchanged for 30+ minutes while the queue churned 5m
+			// reconnects). It goes on the priority lane, and its buckets are old, so it
+			// needs no settle sleep — the delay only starves the worker.
+			job.Delay = 0
+			res = m.queue.EnqueuePriority(job)
+		} else {
+			res = m.queue.Enqueue(job)
+		}
+		switch res {
 		case enqueueResultQueued:
 			enqueued++
 			m.enqueued.Add(1)
@@ -378,20 +699,26 @@ func (m *Manager) ForceBackfill(req BackfillRequest) BackfillResponse {
 }
 
 // worker processes recovery jobs from the queue.
-func (m *Manager) worker(ctx context.Context, id int) {
+// defaultPriorityWorkers is the dedicated share of the pool. Zero when there is a single
+// worker: splitting one worker would remove the bulk lane instead of protecting the priority.
+func defaultPriorityWorkers(maxWorkers int) int {
+	if maxWorkers <= 1 {
+		return 0
+	}
+	share := maxWorkers / 3
+	if share < 1 {
+		share = 1
+	}
+	if share >= maxWorkers {
+		share = maxWorkers - 1
+	}
+	return share
+}
+
+func (m *Manager) worker(ctx context.Context, id int, priorityOnly bool) {
 	defer m.wg.Done()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		// Priority is checked on its own first: a plain select picks uniformly among ready
-		// cases, dissolving the priority into a coin flip.
-		case job, ok := <-m.queue.ReadPriority():
-			if !ok {
-				return
-			}
-			m.safeProcess(ctx, id, job)
-		default:
+	if priorityOnly {
+		for {
 			select {
 			case <-ctx.Done():
 				return
@@ -400,13 +727,65 @@ func (m *Manager) worker(ctx context.Context, id int) {
 					return
 				}
 				m.safeProcess(ctx, id, job)
+			}
+		}
+	}
+	// PRIORITY IS BOUNDED, NOT ABSOLUTE. Checking the priority channel before the bulk one
+	// used to starve the bulk queue whenever targeted repairs outnumbered workers: with
+	// thousands of exact buckets queued every scan, the window batches for large holes
+	// (a cut seed) never ran, so those symbols stayed frozen while the counter kept moving.
+	// One bulk job every priorityBurst keeps the settle priority without starving the rest.
+	// Measured: with 16, a boot sweep of ~450 multi-timeframe jobs held the few large-hole
+	// batches for ~50 minutes; 4 keeps the settle prompt and drains the sweep in minutes.
+	const priorityBurst = 4
+	streak := 0
+	for {
+		if streak < priorityBurst {
+			select {
+			case <-ctx.Done():
+				return
+			// Priority is checked first: a plain select picks uniformly among ready
+			// cases, dissolving the priority into a coin flip.
+			case job, ok := <-m.queue.ReadPriority():
+				if !ok {
+					return
+				}
+				m.safeProcess(ctx, id, job)
+				streak++
+				continue
+			default:
+			}
+		}
+		// The burst is spent: take one bulk job if there is one, then resume priority.
+		if streak >= priorityBurst {
+			select {
 			case job, ok := <-m.queue.Read():
 				if !ok {
 					return
 				}
 				m.safeProcess(ctx, id, job)
 				m.queue.Promote(DefaultPromoteBatch)
+				streak = 0
+				continue
+			default:
 			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case job, ok := <-m.queue.ReadPriority():
+			if !ok {
+				return
+			}
+			m.safeProcess(ctx, id, job)
+			streak++
+		case job, ok := <-m.queue.Read():
+			if !ok {
+				return
+			}
+			m.safeProcess(ctx, id, job)
+			m.queue.Promote(DefaultPromoteBatch)
+			streak = 0
 		}
 	}
 }
@@ -428,22 +807,266 @@ func (m *Manager) safeProcess(ctx context.Context, workerID int, job RecoveryJob
 	m.process(ctx, workerID, job)
 }
 
+// sampleSymbols names up to limit symbols for a log line. A fleet sweep would otherwise
+// print hundreds of names (or none, which is worse: the window is unattributable).
+func sampleSymbols(symbols []string, limit int) string {
+	if len(symbols) == 0 {
+		return ""
+	}
+	if limit <= 0 || limit > len(symbols) {
+		limit = len(symbols)
+	}
+	out := strings.Join(symbols[:limit], ",")
+	if len(symbols) > limit {
+		out += fmt.Sprintf(" (+%d)", len(symbols)-limit)
+	}
+	return out
+}
+
+// confirmedEmptyTTL is how long a venue-confirmed empty span is trusted. Long enough to stop
+// the every-five-minute re-enqueue, short enough that a venue that later lists data is asked
+// again the same day.
+const confirmedEmptyTTL = 12 * time.Hour
+
+// confirmedEmptyMinObservations is how many INDEPENDENT empty answers a bucket needs before the
+// scan stops enqueuing it. One is not enough: a single empty answer can be a provider hiccup or
+// a partially empty window, and trusting it froze real repairs — measured on SNX, whose 227
+// buckets stopped being enqueued after the first pass and never recovered without a deploy.
+const confirmedEmptyMinObservations = 2
+
+// emptyMark counts the empty answers for one bucket and when they expire.
+type emptyMark struct {
+	count  int
+	expiry time.Time
+}
+
+// confirmedEmptyCap bounds the map. A fleet-wide weekend can mark hundreds of thousands of
+// buckets; past the cap the oldest entries are dropped (a re-check, not a correctness loss).
+const confirmedEmptyCap = 200_000
+
+func emptyBucketKey(exchangeID, marketType, symbol, timeframe string, bucketMs int64) string {
+	return exchangeID + "|" + marketType + "|" + symbol + "|" + timeframe + "|" + strconv.FormatInt(bucketMs, 10)
+}
+
+// markConfirmedEmpty records the buckets of [fromMs, toMs) as absent at the venue. A zero-width
+// window marks the single bucket at fromMs.
+func (m *Manager) markConfirmedEmpty(exchangeID, marketType, symbol, timeframe string, fromMs, toMs int64) {
+	tfMs, ok := candle.ParseTimeframeMs(timeframe)
+	if !ok || tfMs <= 0 {
+		return
+	}
+	if toMs <= fromMs {
+		toMs = fromMs + tfMs
+	}
+	now := time.Now()
+	m.emptyMu.Lock()
+	defer m.emptyMu.Unlock()
+	if m.emptyBuckets == nil {
+		m.emptyBuckets = make(map[string]emptyMark, 256)
+	}
+	if len(m.emptyBuckets) >= confirmedEmptyCap {
+		for k, mark := range m.emptyBuckets {
+			if now.After(mark.expiry) {
+				delete(m.emptyBuckets, k)
+			}
+		}
+		if len(m.emptyBuckets) >= confirmedEmptyCap {
+			// Still full: drop the map rather than grow without bound. The next scan asks
+			// once per span again, which is the pre-fix cost, not a wrong answer.
+			clear(m.emptyBuckets)
+		}
+	}
+	for ts := fromMs; ts < toMs; ts += tfMs {
+		key := emptyBucketKey(exchangeID, marketType, symbol, timeframe, ts)
+		mark := m.emptyBuckets[key]
+		mark.count++
+		mark.expiry = now.Add(confirmedEmptyTTL)
+		m.emptyBuckets[key] = mark
+	}
+}
+
+// BucketConfirmedEmpty reports whether the venue already answered "no data" for this bucket.
+// The completeness scan consults it before enqueuing a repair.
+func (m *Manager) BucketConfirmedEmpty(exchangeID, marketType, symbol, timeframe string, bucketMs int64) bool {
+	m.emptyMu.Lock()
+	defer m.emptyMu.Unlock()
+	key := emptyBucketKey(exchangeID, marketType, symbol, timeframe, bucketMs)
+	mark, ok := m.emptyBuckets[key]
+	if !ok {
+		return false
+	}
+	if time.Now().After(mark.expiry) {
+		delete(m.emptyBuckets, key)
+		return false
+	}
+	return mark.count >= confirmedEmptyMinObservations
+}
+
 func (m *Manager) scheduleRetry(job RecoveryJob, tf string, sinceMs int64, fetchLimit int) {
 	m.retry.Schedule(BackfillRetryJob{
 		ExchangeID: job.ExchangeID, MarketType: job.MarketType, Symbol: job.Symbol,
 		Timeframe: tf, SinceMs: sinceMs, FetchLimit: fetchLimit,
 		Attempt: job.RetryAttempt, window: job.window,
 		TargetedTimeframe: job.TargetedTimeframe, TargetedBucket: job.TargetedBucket,
+		BoundedWindow: job.BoundedWindow, Priority: job.Priority,
+		LastFailureCause: job.LastFailureCause,
 	})
+}
+
+// delayedJob is one job waiting for its start instant.
+type delayedJob struct {
+	at  time.Time
+	job RecoveryJob
+}
+
+// scheduleDelayed parks the job until its delay elapses, WITHOUT holding a worker.
+func (m *Manager) scheduleDelayed(job RecoveryJob) {
+	m.delayedMu.Lock()
+	m.delayed = append(m.delayed, delayedJob{at: time.Now().Add(job.Delay), job: job})
+	m.delayedMu.Unlock()
+}
+
+// warnBudgetDeferred logs a budget deferral at most once per identity per minute; repeats go to
+// Debug. The REST-budget-deferred metric is counted by the caller on EVERY deferral: the metric
+// answers "how much backpressure", the log only announces it. The map is pruned by size so a
+// fleet-wide boot cannot leak rate-limit state.
+func (m *Manager) warnBudgetDeferred(workerID int, exchangeID, marketType, symbol, timeframe string) {
+	key := exchangeID + ":" + marketType + "|" + symbol + "|" + timeframe
+	now := time.Now()
+	m.budgetWarnMu.Lock()
+	if m.budgetWarnedAt == nil {
+		m.budgetWarnedAt = make(map[string]time.Time)
+	}
+	last, seen := m.budgetWarnedAt[key]
+	warn := !seen || now.Sub(last) >= budgetWarnWindow
+	if warn {
+		if len(m.budgetWarnedAt) >= budgetWarnCap {
+			for k, at := range m.budgetWarnedAt {
+				if now.Sub(at) >= budgetWarnWindow {
+					delete(m.budgetWarnedAt, k)
+				}
+			}
+			if len(m.budgetWarnedAt) >= budgetWarnCap {
+				clear(m.budgetWarnedAt)
+			}
+		}
+		m.budgetWarnedAt[key] = now
+	}
+	m.budgetWarnMu.Unlock()
+
+	log := logger.OrDiscard(m.log)
+	if warn {
+		log.Warn("gap recovery worker: REST budget exhausted; deferring",
+			"worker", workerID,
+			"exchange", exchangeID,
+			"market_type", marketType,
+			"symbol", symbol,
+			"timeframe", timeframe)
+		return
+	}
+	log.Debug("gap recovery worker: REST budget exhausted; deferring",
+		"worker", workerID,
+		"exchange", exchangeID,
+		"market_type", marketType,
+		"symbol", symbol,
+		"timeframe", timeframe)
+}
+
+// warnTargetedValidation emits the structured validation-failure record at most once per
+// symbol/flow per validationWarnWindow; repeats stay visible at Debug. The counter and
+// projection are updated independently on every failure.
+func (m *Manager) warnTargetedValidation(flowKey string, attrs ...any) {
+	now := time.Now()
+	m.validationWarnMu.Lock()
+	if m.validationWarnedAt == nil {
+		m.validationWarnedAt = make(map[string]time.Time)
+	}
+	last, seen := m.validationWarnedAt[flowKey]
+	warn := !seen || now.Sub(last) >= validationWarnWindow
+	if warn {
+		if len(m.validationWarnedAt) >= budgetWarnCap {
+			for k, at := range m.validationWarnedAt {
+				if now.Sub(at) >= validationWarnWindow {
+					delete(m.validationWarnedAt, k)
+				}
+			}
+			if len(m.validationWarnedAt) >= budgetWarnCap {
+				clear(m.validationWarnedAt)
+			}
+		}
+		m.validationWarnedAt[flowKey] = now
+	}
+	m.validationWarnMu.Unlock()
+
+	log := logger.OrDiscard(m.log)
+	if warn {
+		log.Warn("gap recovery worker: targeted validation failed", attrs...)
+		return
+	}
+	log.Debug("gap recovery worker: targeted validation failed", attrs...)
+}
+
+// delayedLoop promotes due jobs back into their lane. A 200ms tick bounds the start skew;
+// the settle window is seconds, so the skew is noise.
+func (m *Manager) delayedLoop(ctx context.Context) {
+	t := time.NewTicker(200 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			var due []RecoveryJob
+			m.delayedMu.Lock()
+			keep := m.delayed[:0]
+			for _, d := range m.delayed {
+				if d.at.After(now) {
+					keep = append(keep, d)
+					continue
+				}
+				due = append(due, d.job)
+			}
+			m.delayed = keep
+			m.delayedMu.Unlock()
+			for _, job := range due {
+				m.requeueDue(job)
+			}
+		}
+	}
+}
+
+// requeueDue returns a due job to the lane its intent belongs to, with the delay spent.
+func (m *Manager) requeueDue(job RecoveryJob) {
+	job.Delay = 0
+	if job.TargetedBucket > 0 || job.BoundedWindow {
+		m.queue.EnqueuePriority(job)
+		return
+	}
+	m.queue.Enqueue(job)
+	m.queue.Promote(DefaultPromoteBatch)
 }
 
 func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 	if job.Delay > 0 {
-		select {
-		case <-ctx.Done():
+		// Queue-level scheduling: the worker returns immediately and takes other work
+		// while this job waits. Sleeping here is what starved the large-hole batches.
+		if ctx.Err() != nil {
 			return
-		case <-time.After(job.Delay):
 		}
+		m.scheduleDelayed(job)
+		return
+	}
+
+	// A confirmation read is the SECOND independent request, and repeating it would be a THIRD:
+	// the bound is one per marked bucket per episode, and a third request could turn a genuine
+	// mismatch into an endless series of "independent" reads. Every retry site in this cycle
+	// therefore consults this gate.
+	confirmation := job.Confirmation
+	retry := func(tf string, sinceMs int64, fetchLimit int) {
+		if confirmation {
+			return
+		}
+		m.scheduleRetry(job, tf, sinceMs, fetchLimit)
 	}
 
 	client, err := m.clientPool.Get(job.ExchangeID, job.MarketType)
@@ -454,6 +1077,7 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 		return
 	}
 
+	parentCtx := ctx
 	ctx, cancel := context.WithTimeout(ctx, DefaultFetchTimeout)
 	defer cancel()
 
@@ -469,7 +1093,8 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 	if m.cb.IsOpen(job.ExchangeID + ":" + job.MarketType) {
 		logger.OrDiscard(m.log).Warn("gap recovery worker: circuit open; deferring job",
 			"worker", workerID, "exchange", job.ExchangeID, "market_type", job.MarketType)
-		m.scheduleRetry(job, "", 0, 0)
+		job.LastFailureCause = "circuit_open"
+		retry("", 0, 0)
 		return
 	}
 
@@ -570,6 +1195,12 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 		}
 		if targeted {
 			req.UntilMs = gapStart
+		} else if job.BoundedWindow {
+			// A completeness batch names the exact gap window. Without an upper bound the
+			// filler also re-reads everything from the gap to NOW; the write then spends its
+			// budget re-admitting bars the cold tier already has and never reaches the old
+			// edge of a multi-day block.
+			req.UntilMs = job.ReconnectTime.UnixMilli()
 		}
 
 		// Select the filler per exchange (ExtendedKlines for Binance, Basic for others).
@@ -581,30 +1212,41 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 			activeFiller = f
 		}
 
-		// Cap the aggregate recovery rate so recovery cannot trip the venue's request budget;
-		// when exhausted, the timeframe is deferred to retry.
-		if !m.budget.allow() {
+		// Cap the aggregate recovery rate so recovery cannot trip the venue's request budget.
+		// EXHAUSTION IS BACKPRESSURE, NOT A REPAIR ATTEMPT: no fetch was made, so the job keeps
+		// its RetryAttempt and the WHOLE job waits a short deferral on the delayed lane. The
+		// per-timeframe continue used to call the retry path, advancing the attempt; a saturated
+		// boot sweep could then abandon a job at RetryMaxAttempts without a single fetch.
+		if !m.budget.allow(job.Priority) {
 			m.recordRESTBudgetDeferred(job.ExchangeID, internalMarketType)
-			logger.OrDiscard(m.log).Warn("gap recovery worker: REST budget exhausted; deferring",
-				"worker", workerID,
-				"exchange", job.ExchangeID,
-				"market_type", internalMarketType,
-				"symbol", job.Symbol,
-				"timeframe", tf)
-			m.scheduleRetry(job, tf, sinceMs, fetchLimit)
-			continue
+			m.warnBudgetDeferred(workerID, job.ExchangeID, internalMarketType, job.Symbol, tf)
+			job.Delay = budgetDeferralDelay
+			m.scheduleDelayed(job)
+			return
 		}
 
 		// Captured before the call: the exchange cannot have answered before we asked, so a live
 		// delta carrying only older trades is already inside the total this response installs.
 		// See candle.Candle.RequestedAt.
 		requestedAt := time.Now().UnixMilli()
+		targetedEmpty := false
 		result, err := activeFiller.Fill(ctx, client, req)
 		if err == nil && len(result.Historical) == 0 && result.Current == nil {
 			emptyFills++
+			// The venue answered and had nothing for THIS bucket. Only a targeted repair
+			// qualifies: a bounded window can be partially empty (a low-liquidity symbol
+			// inside a multi-day block), and marking the whole span poisoned real repairs —
+			// measured on COAI/DIS, whose last 218/211 buckets stopped being enqueued after
+			// one empty window answer.
+			if targeted && !confirmation {
+				m.markConfirmedEmpty(job.ExchangeID, internalMarketType, internalSymbol, tf, gapStart, gapStart+1)
+				targetedEmpty = true
+			}
 		}
-		if err == nil && targeted {
+		if err == nil && targeted && !confirmation {
 			// The fetch returned. This is the earliest point at which "the repair ran" is true.
+			// A confirmation is a proof read, not a repair trigger, and counting it as one would
+			// make the trigger count grow every time a mark is being cleared.
 			m.metrics.incTargetedRepair(job.ExchangeID, internalMarketType, tf)
 		}
 		if err != nil {
@@ -632,12 +1274,14 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 				"symbol", job.Symbol,
 				"timeframe", tf,
 				"error", err)
-			m.scheduleRetry(job, tf, sinceMs, fetchLimit)
+			job.LastFailureCause = "filler_failed"
+			retry(tf, sinceMs, fetchLimit)
 			continue
 		}
 
 		seeded := false
 		targetedWriteFailed := false
+		writeFailed := false
 		var historicalCandles []candle.Candle
 		fetchedHistorical := result.Historical
 		if targeted {
@@ -676,10 +1320,15 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 			historicalCandles[i].FetchedAt = fetchedAt
 			historicalCandles[i].RequestedAt = requestedAt
 		}
+		// One cold-admission budget PER TIMEFRAME. A deep 5m window (~2000 buckets) can
+		// legitimately spend minutes in the pipeline; a shared budget left 15m/1h/1d with an
+		// expired context and every one of them failed after the first write.
+		writeCtx, writeCancel := context.WithTimeout(parentCtx, DefaultWriteTimeout)
 		if len(historicalCandles) > 0 {
-			if err := m.writer.SeedCandlesBatch(ctx, job.ExchangeID, internalMarketType, internalSymbol, tf, historicalCandles); err != nil {
+			if err := m.writer.SeedCandlesBatch(writeCtx, job.ExchangeID, internalMarketType, internalSymbol, tf, historicalCandles); err != nil {
 				errorCount++
 				targetedWriteFailed = targeted
+				writeFailed = true
 				logger.OrDiscard(m.log).Warn("gap recovery worker: backfill failed",
 					"worker", workerID,
 					"exchange", job.ExchangeID,
@@ -688,6 +1337,11 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 					"timeframe", tf,
 					"candles", len(historicalCandles),
 					"error", err)
+				// A failed admission is NOT retried by the validator: the validator reads the
+				// HOT tier, where the same call may have landed, so a cold-only failure looks
+				// complete. Schedule the retry here, where the failure is known.
+				job.LastFailureCause = string(TargetValidationWriteFailed)
+				retry(tf, sinceMs, fetchLimit)
 			} else {
 				backfilled += len(historicalCandles)
 			}
@@ -715,7 +1369,7 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 				c.Source = string(candle.CandleMergeSourceRESTTotal)
 				c.FetchedAt = fetchedAt
 				c.RequestedAt = requestedAt
-				if err := m.writer.SeedCurrentBucketCandle(ctx, job.ExchangeID, internalMarketType, internalSymbol, tf, c); err != nil {
+				if err := m.writer.SeedCurrentBucketCandle(writeCtx, job.ExchangeID, internalMarketType, internalSymbol, tf, c); err != nil {
 					errorCount++
 					logger.OrDiscard(m.log).Warn("gap recovery worker: store failed",
 						"worker", workerID,
@@ -740,11 +1394,12 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 			// An interior repair has no obligation to close unrelated holes. Compare the values
 			// the filler measured and require a successful write admission; neither claims the
 			// cold WAL has applied the row.
-			stored, queryErr := m.writer.GetCandlesByScoreRange(ctx, job.ExchangeID, internalMarketType, internalSymbol, tf, gapStart, gapStart)
+			stored, queryErr := m.writer.GetCandlesByScoreRange(writeCtx, job.ExchangeID, internalMarketType, internalSymbol, tf, gapStart, gapStart)
 			fetchedTarget := len(historicalCandles) > 0
 			matchesTarget := false
+			var incoming candle.Candle
 			if fetchedTarget {
-				incoming := historicalCandles[len(historicalCandles)-1]
+				incoming = historicalCandles[len(historicalCandles)-1]
 				for _, c := range stored {
 					if sameTargetedValues(c, incoming, result.TakerVolumesAuthoritative) {
 						matchesTarget = true
@@ -752,21 +1407,66 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 					}
 				}
 			}
+			bucketOpen := gapStart >= currentBucket
+			confirmedEmpty := targetedEmpty && m.BucketConfirmedEmpty(job.ExchangeID, internalMarketType, internalSymbol, tf, gapStart)
 			validTarget := queryErr == nil && matchesTarget && fetchedTarget && !targetedWriteFailed
-			if queryErr != nil {
-				logger.OrDiscard(m.log).Warn("gap recovery worker: targeted validation query failed",
+			validation := classifyTargetedValidation(queryErr, fetchedTarget, matchesTarget, targetedWriteFailed, targetedEmpty, bucketOpen, confirmedEmpty, len(stored))
+			if validTarget {
+				validation = TargetValidationMatched
+			}
+			m.metrics.incTargetedValidation(string(validation))
+			if validation != TargetValidationMatched {
+				job.LastFailureCause = string(validation)
+				attrs := []any{
 					"worker", workerID,
 					"exchange", job.ExchangeID,
 					"market_type", internalMarketType,
 					"symbol", job.Symbol,
 					"timeframe", tf,
 					"bucket", gapStart,
-					"error", queryErr)
+					"reason", string(validation),
+				}
+				if queryErr != nil {
+					attrs = append(attrs, "error", queryErr)
+				}
+				if validation == TargetValidationValuesMismatch || validation == TargetValidationStoredMissing {
+					attrs = append(attrs, "stored_count", len(stored))
+					if validation == TargetValidationValuesMismatch && len(stored) > 0 {
+						field, storedValue, incomingValue := targetedDivergence(stored[0], incoming, result.TakerVolumesAuthoritative)
+						if field != "" {
+							attrs = append(attrs,
+								"divergent_field", field,
+								"stored_value", storedValue,
+								"incoming_value", incomingValue)
+						}
+					}
+				}
+				flowKey := job.ExchangeID + ":" + internalMarketType + "|" + internalSymbol + "|" + tf
+				m.warnTargetedValidation(flowKey, attrs...)
+			}
+			if validation == TargetValidationConfirmedEmpty {
+				m.metrics.incTerminal(string(TargetValidationConfirmedEmpty))
 			}
 			missing := 0
 			if !validTarget {
 				missing = 1
-				m.scheduleRetry(job, tf, sinceMs, fetchLimit)
+				switch {
+				case targetedEmpty:
+					// One empty answer is not yet a confirmation: a second INDEPENDENT read is
+					// required. Once the bucket is confirmed empty the venue has said there is
+					// nothing here, so asking again up to the attempt cap only burns REST and
+					// logs a terminal failure — measured on the boot sweep: 500 symbols × 12
+					// attempts of 1w in 20 min.
+					if !confirmedEmpty && !writeFailed {
+						retry(tf, sinceMs, fetchLimit)
+					}
+				case bucketOpen:
+					// The bucket is still OPEN. A targeted repair cannot settle an in-progress
+					// candle — the close path owns it — so retrying now asks a question that
+					// cannot be answered yet.
+				case !writeFailed:
+					retry(tf, sinceMs, fetchLimit)
+				}
 			} else {
 				completedTargeted = true
 			}
@@ -774,7 +1474,7 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 		} else if len(historicalCandles) > 0 || seeded {
 			// The missing count is the only number that says how bad the remaining hole is;
 			// without it every failure looked identical.
-			ok, missing := m.validator.Validate(ctx, job.ExchangeID, internalMarketType, internalSymbol, tf, gapStart, currentBucket)
+			ok, missing := m.validator.Validate(writeCtx, job.ExchangeID, internalMarketType, internalSymbol, tf, gapStart, currentBucket)
 			m.recordValidation(job.ExchangeID, internalMarketType, ok, missing)
 			if !ok {
 				logger.OrDiscard(m.log).Warn("gap recovery: backfill validation failed; buckets still missing",
@@ -783,13 +1483,17 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 					"symbol", job.Symbol,
 					"timeframe", tf,
 					"missing", missing)
-				m.scheduleRetry(job, tf, sinceMs, fetchLimit)
+				if !writeFailed {
+					job.LastFailureCause = "validation_failed"
+					retry(tf, sinceMs, fetchLimit)
+				}
 			}
 		}
 
 		if seeded {
 			successCount++
 		}
+		writeCancel()
 	}
 
 	// A cycle that wrote nothing is not a success, and it is not retried either: scheduling a
@@ -825,7 +1529,7 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 		m.metrics.setSuspendedSymbols(job.ExchangeID, internalMarketType, float64(m.breaker.suspendedCount()))
 	}
 
-	if backfilled > 0 {
+	if backfilled > 0 && errorCount > 0 {
 		logger.OrDiscard(m.log).Warn("gap recovery worker: backfill completed with errors",
 			"worker", workerID,
 			"exchange", job.ExchangeID,
@@ -857,15 +1561,21 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 	}
 }
 
+// sameTargetedValues reports whether the read-back row matches the fetched target. Timestamp is
+// exact; numeric fields use targetedValuesEqual so only float64 representation noise is tolerated
+// and genuine OHLCV/taker differences still fail.
 func sameTargetedValues(stored, incoming candle.Candle, takerAuthoritative bool) bool {
 	if stored.Timestamp != incoming.Timestamp ||
-		stored.Open != incoming.Open || stored.High != incoming.High ||
-		stored.Low != incoming.Low || stored.Close != incoming.Close ||
-		stored.Volume != incoming.Volume {
+		!targetedValuesEqual(stored.Open, incoming.Open) ||
+		!targetedValuesEqual(stored.High, incoming.High) ||
+		!targetedValuesEqual(stored.Low, incoming.Low) ||
+		!targetedValuesEqual(stored.Close, incoming.Close) ||
+		!targetedValuesEqual(stored.Volume, incoming.Volume) {
 		return false
 	}
 	return !takerAuthoritative ||
-		(stored.TakerBuyVolume == incoming.TakerBuyVolume && stored.TakerSellVolume == incoming.TakerSellVolume)
+		(targetedValuesEqual(stored.TakerBuyVolume, incoming.TakerBuyVolume) &&
+			targetedValuesEqual(stored.TakerSellVolume, incoming.TakerSellVolume))
 }
 
 func (m *Manager) updateBacklogHW() {

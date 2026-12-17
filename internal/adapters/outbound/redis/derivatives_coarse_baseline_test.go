@@ -105,6 +105,21 @@ func TestCoarseBaselineRejectsOldNativeCache(t *testing.T) {
 	}
 }
 
+func TestGetCanonicalReading_MissingBaselineReturnsSentinel(t *testing.T) {
+	store, _ := newTestDerivStore(t, "1w")
+	store.SetCoarseSeriesReader(func(context.Context, string, string, string, string, int) ([]*derivatives.DerivativesSnapshot, error) {
+		return nil, nil
+	})
+	_, err := store.GetCanonicalReading(context.Background(), "binance", "future", "NEWUSDT", "1w")
+	if !errors.Is(err, derivatives.ErrCanonicalBaselineUnavailable) {
+		t.Fatalf("missing baseline err = %v, want ErrCanonicalBaselineUnavailable", err)
+	}
+	_, err = store.GetCanonicalReading(context.Background(), "binance", "future", "NEWUSDT", "5m")
+	if err == nil || errors.Is(err, derivatives.ErrCanonicalBaselineUnavailable) {
+		t.Fatalf("noncanonical timeframe err = %v, want noncanonical error", err)
+	}
+}
+
 func TestCoarseBaselineExcludesByActualScoredBar(t *testing.T) {
 	store, _ := newTestDerivStore(t, "1d")
 	ctx := context.Background()

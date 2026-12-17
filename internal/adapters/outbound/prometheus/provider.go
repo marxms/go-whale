@@ -8,12 +8,15 @@ import (
 	"math"
 	"strconv"
 	"sync/atomic"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 
+	httpapi "github.com/marxms/go-whale/internal/adapters/inbound/httpapi"
 	"github.com/marxms/go-whale/internal/adapters/inbound/realtime"
 	binancesdk "github.com/marxms/go-whale/internal/adapters/outbound/binance"
+	"github.com/marxms/go-whale/internal/adapters/outbound/bingx"
 	"github.com/marxms/go-whale/internal/adapters/outbound/questdb"
 	redisstore "github.com/marxms/go-whale/internal/adapters/outbound/redis"
 	"github.com/marxms/go-whale/internal/adapters/outbound/venue"
@@ -42,16 +45,22 @@ const (
 	labelReason     = "reason"
 	labelSymbol     = "symbol"
 	labelOutcome    = "outcome"
+	labelViolation  = "violation"
 	labelTimeframe  = "timeframe"
 	labelFeed       = "feed"
 	labelMarket     = "market"
 	labelCapability = "capability"
+	labelChannel    = "channel"
+	labelCause      = "cause"
+	labelPartition  = "partition"
+	labelResult     = "result"
 )
 
 // Provider holds every registered collector and exposes the owning-package ports.
 type Provider struct {
 	streaming   streaming.Metrics
 	binance     binancesdk.Metrics
+	bingx       bingx.Metrics
 	realtime    realtime.Metrics
 	venue       venue.Metrics
 	questdb     questdb.Metrics
@@ -63,6 +72,7 @@ type Provider struct {
 	netdiag     netdiag.Metrics
 	recovery    recovery.Metrics
 	healthSink  health.GaugeSink
+	marketData  httpapi.MarketDataMetrics
 
 	coinalyzeCycleSeconds func(float64)
 	coinalyzeCycleOverrun func()
@@ -165,7 +175,7 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		Namespace: namespaceGowhale, Subsystem: subsystemBinanceSDK,
 		Name: "disconnect_cause_total",
 		Help: "WebSocket disconnects by classified cause (close_<code>/tcp_reset/eof/io_timeout/...), captured from the SDK ErrorChan.",
-	}, []string{labelExchange, labelMarketType, "cause"})
+	}, []string{labelExchange, labelMarketType, labelCause})
 	lastMessageAge := prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: namespaceGowhale, Subsystem: subsystemBinanceSDK,
 		Name: "last_message_age_seconds",
@@ -175,7 +185,7 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		Namespace: namespaceGowhale, Subsystem: subsystemBinanceSDK,
 		Name: "partition_stale_fraction",
 		Help: "Fraction of a partition's symbols stale per the liveness ledger",
-	}, []string{labelExchange, labelMarketType, "partition"})
+	}, []string{labelExchange, labelMarketType, labelPartition})
 	healthState := prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: namespaceGowhale, Subsystem: subsystemBinanceSDK,
 		Name: "health_state",
@@ -191,6 +201,11 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		Name: "trades_dropped_total",
 		Help: "Trades LOST by exchange and market type (parse failure, callback panic, or an append refused by a full buffer). Excludes trades that were stored.",
 	}, []string{labelExchange, labelMarketType})
+	tradesDroppedClassified := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespaceGowhale, Subsystem: subsystemStream,
+		Name: "trades_dropped_classified_total",
+		Help: "Trades LOST locally with the reason, symbol and real connection partition, for every venue. Its delta sums to the venue's legacy aggregate; a drop without a location is unmeasured.",
+	}, []string{labelExchange, labelMarketType, labelSymbol, labelPartition, labelReason})
 	tradesIngested := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespaceGowhale, Subsystem: subsystemBinanceSDK,
 		Name: "trades_ingested_total",
@@ -221,6 +236,16 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		Name: "starvation_suppressed_reconnect_total",
 		Help: "Watchdog reconnects suppressed because all partitions stale coincided with process descheduling",
 	}, []string{labelExchange, labelMarketType})
+	edgeBanned := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespaceGowhale, Subsystem: subsystemBinanceSDK,
+		Name: "edge_banned_total",
+		Help: "Per-edge circuit breakers armed after two short-lived peer closes within 30 s. The edge is removed from the dial rotation for 5 minutes; no IP label keeps cardinality bounded.",
+	}, []string{labelExchange, labelMarketType})
+	pongErrors := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespaceGowhale, Subsystem: subsystemBinanceSDK,
+		Name: "pong_errors_total",
+		Help: "Client pings left unanswered past the pong deadline, plus failed pong writes, as reported in the connection close evidence. A rising series names the pong path, not a generic read timeout.",
+	}, []string{labelExchange, labelMarketType})
 	klineFramesTotal := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "kline_feed_frames_total",
 		Help: "Venue candle frames accepted from the stream, by scope. A FLAT series while the market is open is the signature of a dead partition.",
@@ -236,11 +261,40 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 	klinePartitionFrames := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "kline_feed_partition_frames_total",
 		Help: "Candle frames accepted per connection. A partition whose series stays flat while its peers advance is the silent socket.",
-	}, []string{labelExchange, labelMarketType, "partition"})
+	}, []string{labelExchange, labelMarketType, labelPartition})
 	klineRoute := prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "kline_feed_route",
 		Help: "Stream-class route the feed dialled. An unrouted futures connection receives only public-class streams and zero klines.",
 	}, []string{labelExchange, labelMarketType, "route"})
+	// Per-partition transport discriminators. The partition id is bounded by the live feed
+	// identities and the cause set is closed, so labels stay low-cardinality.
+	klineHandlerDuration := prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "kline_handler_duration_seconds",
+		Help:    "Data-handler duration per kline partition. High pong RTT paired with high handler duration names read-loop saturation, not the venue.",
+		Buckets: []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
+	}, []string{labelExchange, labelMarketType, labelPartition})
+	klinePongRTT := prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "kline_pong_rtt_seconds",
+		Help:    "Round trip from sending a client ping to processing its pong, per kline partition.",
+		Buckets: []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
+	}, []string{labelExchange, labelMarketType, labelPartition})
+	klinePongProcessingDelay := prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "kline_pong_processing_delay_seconds",
+		Help:    "Read-loop lag observed when a pong was processed: longest data-handler slice overlapping the outstanding ping, per kline partition.",
+		Buckets: []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
+	}, []string{labelExchange, labelMarketType, labelPartition})
+	klinePingOutstanding := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "kline_ping_outstanding",
+		Help: "1 while a client ping is awaiting its pong on a kline partition, else 0.",
+	}, []string{labelExchange, labelMarketType, labelPartition})
+	klinePartitionRestart := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "kline_partition_restart_total",
+		Help: "Kline partition restart attempts by partition and bounded cause (classified close cause, silence, or fleet_restart).",
+	}, []string{labelExchange, labelMarketType, labelPartition, labelCause})
+	klinePartitionRedialFailure := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "kline_partition_redial_failure_total",
+		Help: "Failed kline partition redials by partition and bounded cause (edge_banned, deadline_exceeded, canceled, dial_failed).",
+	}, []string{labelExchange, labelMarketType, labelPartition, labelCause})
 
 	p.binance = binancesdk.Metrics{
 		GoroutinesTotal:        func(ex, mt string, n float64) { goroutinesTotal.WithLabelValues(ex, mt).Set(n) },
@@ -254,15 +308,31 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		PartitionStaleFractionDelete: func(ex, mt string) {
 			partitionStale.DeletePartialMatch(prometheus.Labels{labelExchange: ex, labelMarketType: mt})
 		},
-		HealthState:                   func(ex, mt string, state float64) { healthState.WithLabelValues(ex, mt).Set(state) },
-		MessagesInTotal:               func(ex, mt string) { messagesIn.WithLabelValues(ex, mt).Inc() },
-		TradesDroppedTotal:            func(ex, mt string) { tradesDropped.WithLabelValues(ex, mt).Inc() },
+		HealthState:        func(ex, mt string, state float64) { healthState.WithLabelValues(ex, mt).Set(state) },
+		MessagesInTotal:    func(ex, mt string) { messagesIn.WithLabelValues(ex, mt).Inc() },
+		TradesDroppedTotal: func(ex, mt string) { tradesDropped.WithLabelValues(ex, mt).Inc() },
+		TradesDroppedClassified: func(ex, mt, symbol string, partition int, reason string) {
+			tradesDroppedClassified.WithLabelValues(ex, mt, symbol, strconv.Itoa(partition), reason).Inc()
+		},
+		// The vec is keyed by symbol+partition+reason, so its cardinality otherwise follows
+		// the history of subscribed symbols. Cleanup belongs HERE, at unsubscribe, and not on
+		// a TTL: unsubscribe is the instant the location stops existing, so a delete is both
+		// timely and bounded by the live fleet; a TTL would keep a dead symbol's last count
+		// exported and let a later subscription inherit it. DeletePartialMatch removes every
+		// partition/reason series of the symbol and is idempotent.
+		TradesDroppedClassifiedDelete: func(ex, mt, symbol string) {
+			tradesDroppedClassified.DeletePartialMatch(prometheus.Labels{
+				labelExchange: ex, labelMarketType: mt, labelSymbol: symbol,
+			})
+		},
 		TradesIngestedTotal:           func(ex, mt string) { tradesIngested.WithLabelValues(ex, mt).Inc() },
 		ReconnectSignalsDropped:       func(ex, mt string) { reconnectSignalsDropped.WithLabelValues(ex, mt).Inc() },
 		ResubscribeIncompleteTotal:    func(ex, mt string, n float64) { resubscribeIncomplete.WithLabelValues(ex, mt).Add(n) },
 		ResubscribeUnverifiedTotal:    func(ex, mt string, n float64) { resubscribeUnverified.WithLabelValues(ex, mt).Add(n) },
 		DynamicSubscribeDeferredTotal: func(ex, mt string) { dynamicSubscribeDeferred.WithLabelValues(ex, mt).Inc() },
 		StarvationSuppressedTotal:     func(ex, mt string) { starvationSuppressed.WithLabelValues(ex, mt).Inc() },
+		EdgeBannedTotal:               func(ex, mt string) { edgeBanned.WithLabelValues(ex, mt).Inc() },
+		PongErrorsTotal:               func(ex, mt string, n float64) { pongErrors.WithLabelValues(ex, mt).Add(n) },
 		KlineFramesTotal:              func(ex, mt string) { klineFramesTotal.WithLabelValues(ex, mt).Inc() },
 		KlineFramesRejected:           func(ex, mt string) { klineFramesRejected.WithLabelValues(ex, mt).Inc() },
 		KlineSymbolsAttached:          func(ex, mt string, n float64) { klineSymbolsAttached.WithLabelValues(ex, mt).Set(n) },
@@ -270,6 +340,24 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 			klinePartitionFrames.WithLabelValues(ex, mt, strconv.Itoa(partition)).Inc()
 		},
 		KlineRoute: func(ex, mt, route string) { klineRoute.WithLabelValues(ex, mt, route).Set(1) },
+		KlineHandlerDurationSeconds: func(ex, mt string, partition int, seconds float64) {
+			klineHandlerDuration.WithLabelValues(ex, mt, strconv.Itoa(partition)).Observe(seconds)
+		},
+		KlinePongRTTSeconds: func(ex, mt string, partition int, seconds float64) {
+			klinePongRTT.WithLabelValues(ex, mt, strconv.Itoa(partition)).Observe(seconds)
+		},
+		KlinePongProcessingDelaySeconds: func(ex, mt string, partition int, seconds float64) {
+			klinePongProcessingDelay.WithLabelValues(ex, mt, strconv.Itoa(partition)).Observe(seconds)
+		},
+		KlinePingOutstanding: func(ex, mt string, partition int, value float64) {
+			klinePingOutstanding.WithLabelValues(ex, mt, strconv.Itoa(partition)).Set(value)
+		},
+		KlinePartitionRestart: func(ex, mt string, partition int, cause string) {
+			klinePartitionRestart.WithLabelValues(ex, mt, strconv.Itoa(partition), cause).Inc()
+		},
+		KlinePartitionRedialFailure: func(ex, mt string, partition int, cause string) {
+			klinePartitionRedialFailure.WithLabelValues(ex, mt, strconv.Itoa(partition), cause).Inc()
+		},
 		KlineInit: func(ex, mt string) {
 			klineFramesTotal.WithLabelValues(ex, mt)
 			klineFramesRejected.WithLabelValues(ex, mt)
@@ -279,6 +367,22 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 			messagesIn.WithLabelValues(ex, mt)
 			tradesIngested.WithLabelValues(ex, mt)
 			tradesDropped.WithLabelValues(ex, mt)
+			edgeBanned.WithLabelValues(ex, mt)
+			pongErrors.WithLabelValues(ex, mt)
+		},
+	}
+
+	p.bingx = bingx.Metrics{
+		TradesDroppedClassified: func(ex, mt, symbol string, partition int, reason string) {
+			tradesDroppedClassified.WithLabelValues(ex, mt, symbol, strconv.Itoa(partition), reason).Inc()
+		},
+		// Same vec and same rationale as the Binance wiring above: the symbol location's
+		// series is deleted at unsubscribe, not left to a TTL, so BingX cardinality follows
+		// the live fleet instead of the history of swap symbols.
+		TradesDroppedClassifiedDelete: func(ex, mt, symbol string) {
+			tradesDroppedClassified.DeletePartialMatch(prometheus.Labels{
+				labelExchange: ex, labelMarketType: mt, labelSymbol: symbol,
+			})
 		},
 	}
 
@@ -286,9 +390,21 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 	realtimeDropped := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "realtime_publish_dropped_total",
 		Help: "Realtime events discarded because the outbound queue was full, by channel. >0 means the bus could not keep up and subscribers will detect a sequence gap and rehydrate.",
-	}, []string{"channel"})
+	}, []string{labelChannel})
+	realtimeQueueDepth := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "realtime_queue_depth",
+		Help: "Events waiting in the outbound queue, by channel. A rising depth is the bus falling behind; it is not a drop yet.",
+	}, []string{labelChannel})
+	realtimeOldestPendingAge := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "realtime_oldest_pending_age_seconds",
+		Help: "Age of the oldest event still pending in the outbound queue, by channel. It updates on traffic and is an upper bound when the head was just consumed.",
+	}, []string{labelChannel})
 	p.realtime = realtime.Metrics{
-		PublishDropped: func(channel string) { realtimeDropped.WithLabelValues(channel).Inc() },
+		PublishDropped:    func(channel string) { realtimeDropped.WithLabelValues(channel).Inc() },
+		PublishQueueDepth: func(channel string, depth int) { realtimeQueueDepth.WithLabelValues(channel).Set(float64(depth)) },
+		PublishOldestPendingAge: func(channel string, age time.Duration) {
+			realtimeOldestPendingAge.WithLabelValues(channel).Set(age.Seconds())
+		},
 	}
 
 	// Coverage gauges updated by the health aggregation.
@@ -302,6 +418,33 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 	}, []string{labelExchange, labelMarketType})
 	p.healthSink.SymbolsConfigured = func(ex, mt string, n int) { symbolsConfigured.WithLabelValues(ex, mt).Set(float64(n)) }
 	p.healthSink.SymbolsEffective = func(ex, mt string, n int) { symbolsEffective.WithLabelValues(ex, mt).Set(float64(n)) }
+
+	// Membership census gauges: read-only diagnostics comparing subscriptions with the kline
+	// feed's attached partitions and muted set. Bounded scope labels; no symbol label.
+	membershipGauge := func(name, help string) *prometheus.GaugeVec {
+		return prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: name, Help: help}, []string{labelExchange, labelMarketType})
+	}
+	membershipSubscribed := membershipGauge("kline_membership_subscribed", "Subscribed symbols for the kline feed scope.")
+	membershipAttached := membershipGauge("kline_membership_attached", "Symbols attached to a live kline partition handler (including muted).")
+	membershipMuted := membershipGauge("kline_membership_muted", "Symbols in the kline feed's muted set.")
+	membershipMonitored := membershipGauge("kline_membership_monitored", "Subscribed symbols excluding TradFi/non-coin markets (health liveness denominator).")
+	membershipSlotSum := membershipGauge("kline_membership_partition_slot_sum", "Sum of symbol slots across the kline feed's partitions, matching /health.partitions.")
+	membershipWithoutProducer := membershipGauge("kline_membership_symbols_without_producer", "Subscribed non-muted symbols with zero live kline producers.")
+	membershipMultipleProducers := membershipGauge("kline_membership_symbols_with_multiple_producers", "Symbols attached to more than one live kline producer.")
+	membershipAttachedNotSubscribed := membershipGauge("kline_membership_attached_not_subscribed", "Attached kline symbols absent from the subscription list.")
+	membershipSubscribedNotAttached := membershipGauge("kline_membership_subscribed_not_attached", "Subscribed symbols with no attached kline handler.")
+	p.healthSink.MembershipCensus = func(c health.MembershipCensus) {
+		ex, mt := health.SplitScope(c.Scope)
+		membershipSubscribed.WithLabelValues(ex, mt).Set(float64(c.Subscribed))
+		membershipAttached.WithLabelValues(ex, mt).Set(float64(c.Attached))
+		membershipMuted.WithLabelValues(ex, mt).Set(float64(c.Muted))
+		membershipMonitored.WithLabelValues(ex, mt).Set(float64(c.Monitored))
+		membershipSlotSum.WithLabelValues(ex, mt).Set(float64(c.PartitionSlotSum))
+		membershipWithoutProducer.WithLabelValues(ex, mt).Set(float64(c.SymbolsWithoutProducer))
+		membershipMultipleProducers.WithLabelValues(ex, mt).Set(float64(c.SymbolsWithMultipleProducers))
+		membershipAttachedNotSubscribed.WithLabelValues(ex, mt).Set(float64(c.AttachedNotSubscribed))
+		membershipSubscribedNotAttached.WithLabelValues(ex, mt).Set(float64(c.SubscribedNotAttached))
+	}
 
 	// Venue.
 	lsrShareSumViolation := prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -337,18 +480,56 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 	coldPipelinePendingRows := prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "cold_pipeline_pending_rows", Help: "Rows owned by the pipeline sweep until confirmed applied; excludes entries still in its bounded input channel.",
 	})
+	coldPipelineQuarantinedDays := prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "cold_pipeline_quarantined_days", Help: "DAYS fenced with an unknown cold write outcome and never resent; the REST repair owns their buckets. Unlike cold_pipeline_blocked, this does not return to 0 when the DAY leaves the retry path.",
+	})
+	coldPipelineQuarantinedRows := prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "cold_pipeline_quarantined_rows", Help: "Rows the quarantined DAYs owned; each one is a bucket the REST repair must reconstruct.",
+	})
 	coldSeedNoopRows := prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "cold_seed_noop_rows_total", Help: "Seed/backfill rows whose complete physical cold write was already applied before this sweep; this is not a WAL acknowledgement for other rows.",
+	})
+	coldPipelineDropped := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "cold_pipeline_dropped_total", Help: "Closed candles refused by the non-blocking cold pipeline, by exchange and market type. >0 means the cold copy is behind and the bar was marked cold_pending.",
+	}, []string{labelExchange, labelMarketType})
+	coldPendingDepth := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "cold_pending_depth", Help: "Bars marked cold_pending by refused cold writes, by exchange and market type.",
+	}, []string{labelExchange, labelMarketType})
+	coldDurableFalse := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "cold_durable_false_total", Help: "ColdDurable checks that found the bar not readable from the cold after the apply barrier, by exchange and market type.",
+	}, []string{labelExchange, labelMarketType})
+	hotWriterDepth := prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "hot_writer_depth", Help: "Closed-bucket snapshots pending or in flight in the single-owner hot write-behind queue.",
+	})
+	hotWriterOldestPending := prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "hot_writer_oldest_pending_seconds", Help: "Age of the oldest closed-bucket snapshot still waiting for the hot tier. Climbs while Redis is slow or failing.",
+	})
+	hotWriterDropped := prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "hot_writer_dropped_total", Help: "Closed-bucket snapshots refused by the bounded hot writer queue (first drop also logged).",
+	})
+	hotWriterFailed := prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "hot_writer_failed_total", Help: "Hot writer flushes that failed; the batch returns to the queue and is retried.",
+	})
+	hotWriterCoalesced := prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "hot_writer_coalesced_total", Help: "Closed-bucket snapshots replaced by a newer snapshot of the SAME series and bar.",
 	})
 	coldFlushAge := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "cold_last_flush_age_seconds",
 		Help: "Seconds since the cold tier (QuestDB) last COMMITTED a batch. Climbs when writes are failing or when no closed candles are being produced; NaN when no cold store is configured. This is the signal that was absent during the 13h silent cold-write outage.",
 	}, p.coldFlushAgeValue)
+	coldDayFence := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "cold_day_fence_total",
+		Help: "DAY writes fenced mid-apply, by pipeline phase and closed reason (deadline_exceeded, canceled, other). Survives log rotation.",
+	}, []string{"phase", labelReason})
 	p.questdb = questdb.Metrics{
-		DerivativesColdDegraded: func(outcome string, n float64) { derivativesColdDegraded.WithLabelValues(outcome).Add(n) },
-		ColdPipelineBlocked:     func(v float64) { coldPipelineBlocked.Set(v) },
-		ColdPipelinePendingRows: func(v float64) { coldPipelinePendingRows.Set(v) },
-		ColdSeedNoopRows:        func(n float64) { coldSeedNoopRows.Add(n) },
+		DerivativesColdDegraded:     func(outcome string, n float64) { derivativesColdDegraded.WithLabelValues(outcome).Add(n) },
+		ColdPipelineBlocked:         func(v float64) { coldPipelineBlocked.Set(v) },
+		ColdPipelinePendingRows:     func(v float64) { coldPipelinePendingRows.Set(v) },
+		ColdPipelineQuarantinedDays: func(v float64) { coldPipelineQuarantinedDays.Set(v) },
+		ColdPipelineQuarantinedRows: func(v float64) { coldPipelineQuarantinedRows.Set(v) },
+		ColdSeedNoopRows:            func(n float64) { coldSeedNoopRows.Add(n) },
+		ColdPipelineDropped:         func(ex, mt string) { coldPipelineDropped.WithLabelValues(ex, mt).Inc() },
+		ColdDayFenceTotal:           func(phase, reason string) { coldDayFence.WithLabelValues(phase, reason).Inc() },
 	}
 
 	// Redis derivatives.
@@ -360,8 +541,13 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 			"a number; before this sweep, a single one canceled the series write for that " +
 			"symbol across every timeframe.",
 	}, []string{"field"})
+	gapMarkCleared := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "gap_mark_cleared_total",
+		Help: "HasGap marks cleared by an authoritative proof, by source: venue_final, confirmed_rest_read, fold_children.",
+	}, []string{"source"})
 	p.redis = redisstore.Metrics{
 		SeriesNonFiniteDiscarded: func(field string) { seriesNonFinite.WithLabelValues(field).Inc() },
+		GapMarkClearedTotal:      func(source string) { gapMarkCleared.WithLabelValues(source).Inc() },
 	}
 
 	// Candle engine.
@@ -448,6 +634,14 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		Name: "cold_append_aborted_total",
 		Help: "Seed/backfill cold-tier appends aborted mid-batch (ctx-cancel / pipeline shutdown), leaving post-abort candles unwritten to cold. The batch error is surfaced for retry.",
 	})
+	sanityViolation := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "candle_sanity_violation_total",
+		Help: "Folded candles that contradicted their own children, by violation. violation=ohlc_order (high<low, or open/close outside the range), violation=high_below_children, violation=low_above_children, violation=volume_mismatch (a bucket declaring itself complete is not the sum of its children). The bar is still published, marked provisional: refusing the write would re-freeze the bucket, which is the defect this check surfaces.",
+	}, []string{labelExchange, labelMarketType, labelTimeframe, labelViolation})
+	openBucketMarkedIncomplete := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "kline_open_bucket_marked_incomplete_total",
+		Help: "Open buckets newly marked HasGap by the kline restart hole path, by exchange, market_type and timeframe.",
+	}, []string{labelExchange, labelMarketType, labelTimeframe})
 
 	p.engine = engine.Metrics{
 		WarmSeedTotal:                 func(ex, mt, tf, outcome string) { warmSeed.WithLabelValues(ex, mt, tf, outcome).Inc() },
@@ -461,16 +655,28 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		SeedRepairEvicted:             func() { seedRepairEvicted.Inc() },
 		SeedRepairOutsideRetention:    func() { seedRepairOutsideRetention.Inc() },
 		ColdAppendAborted:             func() { coldAppendAborted.Inc() },
-		ColdMissingBuckets:            func(ex, mt, tf string, v float64) { coldMissingBuckets.WithLabelValues(ex, mt, tf).Set(v) },
-		ColdSymbolsWithGaps:           func(ex, mt, tf string, v float64) { coldSymbolsWithGaps.WithLabelValues(ex, mt, tf).Set(v) },
-		ColdSymbolsExpected:           func(ex, mt, tf string, v float64) { coldSymbolsExpected.WithLabelValues(ex, mt, tf).Set(v) },
-		ColdSymbolsAbsent:             func(ex, mt, tf string, v float64) { coldSymbolsAbsent.WithLabelValues(ex, mt, tf).Set(v) },
-		DurableRows:                   func(tf string, v float64) { durableRows.WithLabelValues(tf).Set(v) },
-		DurableMissingBuckets:         func(tf string, v float64) { durableMissingBuckets.WithLabelValues(tf).Set(v) },
-		DurableColumnCovered:          func(tf, column string, v float64) { durableColumnCovered.WithLabelValues(tf, column).Set(v) },
-		DurableTimeframeCovered:       func(tf string, v float64) { durableTimeframeCovered.WithLabelValues(tf).Set(v) },
-		DurableIncoherentFunding:      func(tf string, v float64) { durableIncoherentFunding.WithLabelValues(tf).Set(v) },
-		DurableDimensionsMeasured:     func(v float64) { durableDimensionsMeasured.Set(v) },
+		CandleSanityViolationTotal:    func(ex, mt, tf, violation string) { sanityViolation.WithLabelValues(ex, mt, tf, violation).Inc() },
+		OpenBucketMarkedIncompleteTotal: func(ex, mt, tf string, n float64) {
+			openBucketMarkedIncomplete.WithLabelValues(ex, mt, tf).Add(n)
+		},
+		GapMarkClearedTotal:       func(source string) { gapMarkCleared.WithLabelValues(source).Inc() },
+		ColdMissingBuckets:        func(ex, mt, tf string, v float64) { coldMissingBuckets.WithLabelValues(ex, mt, tf).Set(v) },
+		ColdSymbolsWithGaps:       func(ex, mt, tf string, v float64) { coldSymbolsWithGaps.WithLabelValues(ex, mt, tf).Set(v) },
+		ColdSymbolsExpected:       func(ex, mt, tf string, v float64) { coldSymbolsExpected.WithLabelValues(ex, mt, tf).Set(v) },
+		ColdSymbolsAbsent:         func(ex, mt, tf string, v float64) { coldSymbolsAbsent.WithLabelValues(ex, mt, tf).Set(v) },
+		DurableRows:               func(tf string, v float64) { durableRows.WithLabelValues(tf).Set(v) },
+		DurableMissingBuckets:     func(tf string, v float64) { durableMissingBuckets.WithLabelValues(tf).Set(v) },
+		DurableColumnCovered:      func(tf, column string, v float64) { durableColumnCovered.WithLabelValues(tf, column).Set(v) },
+		DurableTimeframeCovered:   func(tf string, v float64) { durableTimeframeCovered.WithLabelValues(tf).Set(v) },
+		DurableIncoherentFunding:  func(tf string, v float64) { durableIncoherentFunding.WithLabelValues(tf).Set(v) },
+		DurableDimensionsMeasured: func(v float64) { durableDimensionsMeasured.Set(v) },
+		ColdPendingDepth:          func(ex, mt string, v float64) { coldPendingDepth.WithLabelValues(ex, mt).Set(v) },
+		ColdDurableFalse:          func(ex, mt string) { coldDurableFalse.WithLabelValues(ex, mt).Inc() },
+		HotWriterDepth:            func(v float64) { hotWriterDepth.Set(v) },
+		HotWriterOldestPending:    func(seconds float64) { hotWriterOldestPending.Set(seconds) },
+		HotWriterDropped:          func() { hotWriterDropped.Inc() },
+		HotWriterFailed:           func() { hotWriterFailed.Inc() },
+		HotWriterCoalesced:        func() { hotWriterCoalesced.Inc() },
 	}
 
 	// Derivatives collector.
@@ -503,7 +709,7 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		Namespace: namespaceGowhale, Subsystem: subsystemDerivatives,
 		Name: "funding_interval_comparison_total",
 		Help: "Comparisons between the MEASURED settlement spacing and the interval the exchange DECLARES: agree, diverge, no_measurement, no_metadata.",
-	}, []string{labelExchange, "result"})
+	}, []string{labelExchange, labelResult})
 	fundingIntervalMeasurement := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespaceGowhale, Subsystem: subsystemDerivatives,
 		Name: "funding_interval_measurement_total",
@@ -606,6 +812,43 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		Help: "Sum of the base-asset quantity of every trade admitted into the aggregator. Compare against engine_applied_delta_volume_total for the same scope: equal means the shortfall is upstream of this process, greater means it is ours.",
 	}, []string{labelExchange, labelMarketType})
 
+	tradesBufferFill := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespaceGowhale, Subsystem: subsystemStream,
+		Name: "trades_buffer_fill",
+		Help: "Trades currently held by a symbol buffer, sampled every 500 ms. Not on the ingest hot path.",
+	}, []string{labelExchange, labelMarketType, labelSymbol})
+	tradesBufferMaxFill := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespaceGowhale, Subsystem: subsystemStream,
+		Name: "trades_buffer_max_fill",
+		Help: "High-water mark of a symbol buffer since the client was created. A drained buffer keeps the evidence of its burst.",
+	}, []string{labelExchange, labelMarketType, labelSymbol})
+	tradesBufferCapacity := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespaceGowhale, Subsystem: subsystemStream,
+		Name: "trades_buffer_capacity",
+		Help: "Resolved per-symbol capacity the buffer refuses at (the configured cap or its fallback).",
+	}, []string{labelExchange, labelMarketType, labelSymbol})
+	tradesBufferLastDrainAge := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespaceGowhale, Subsystem: subsystemStream,
+		Name: "trades_buffer_last_drain_age_seconds",
+		Help: "Seconds since this symbol's buffer last emptied. A rising value with a non-zero fill is a stalled drain, not an idle market.",
+	}, []string{labelExchange, labelMarketType, labelSymbol})
+
+	workerBusySeconds := prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: namespaceGowhale, Subsystem: subsystemStream,
+		Name: "worker_busy_seconds_total",
+		Help: "Aggregate time workers spent draining symbol buffers. Paired with queue/in-flight it separates a fast worker on an empty queue from a saturated pool.",
+	})
+	workerQueueDepth := prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: namespaceGowhale, Subsystem: subsystemStream,
+		Name: "worker_queue_depth",
+		Help: "Symbols waiting in the processing queue at sample time.",
+	})
+	workerInFlight := prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: namespaceGowhale, Subsystem: subsystemStream,
+		Name: "worker_in_flight",
+		Help: "Workers currently draining a symbol at sample time.",
+	})
+
 	p.ingestion = ingestion.Metrics{
 		TradesDiscarded:   func(ex, mt, reason string) { tradesDiscarded.WithLabelValues(ex, mt, reason).Inc() },
 		TradesMissing:     func(ex, mt string, n float64) { tradesMissing.WithLabelValues(ex, mt).Add(n) },
@@ -617,6 +860,24 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		PreregisterMissing:  func(ex, mt string) { tradesMissing.WithLabelValues(ex, mt) },
 		PreregisterAdmitted: func(ex, mt string) { admittedVolume.WithLabelValues(ex, mt) },
 		ForgetAdmitted:      func(ex, mt string) { admittedVolume.DeleteLabelValues(ex, mt) },
+		SetTradesBuffer: func(ex, mt, symbol string, current, maxFill, capacity int, lastDrainAgeSeconds float64) {
+			tradesBufferFill.WithLabelValues(ex, mt, symbol).Set(float64(current))
+			tradesBufferMaxFill.WithLabelValues(ex, mt, symbol).Set(float64(maxFill))
+			tradesBufferCapacity.WithLabelValues(ex, mt, symbol).Set(float64(capacity))
+			tradesBufferLastDrainAge.WithLabelValues(ex, mt, symbol).Set(lastDrainAgeSeconds)
+		},
+		DeleteTradesBuffer: func(ex, mt, symbol string) {
+			labels := prometheus.Labels{labelExchange: ex, labelMarketType: mt, labelSymbol: symbol}
+			tradesBufferFill.DeletePartialMatch(labels)
+			tradesBufferMaxFill.DeletePartialMatch(labels)
+			tradesBufferCapacity.DeletePartialMatch(labels)
+			tradesBufferLastDrainAge.DeletePartialMatch(labels)
+		},
+		AddWorkerBusy: func(seconds float64) { workerBusySeconds.Add(seconds) },
+		SetWorkerQueue: func(queued, inFlight int) {
+			workerQueueDepth.Set(float64(queued))
+			workerInFlight.Set(float64(inFlight))
+		},
 	}
 
 	// Netdiag.
@@ -633,7 +894,7 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 	validationTotal := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "gap_recovery_validation_total",
 		Help: "Total number of gap-recovery validation attempts.",
-	}, []string{labelExchange, labelMarketType, "result"})
+	}, []string{labelExchange, labelMarketType, labelResult})
 	validationFailed := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "gap_recovery_validation_failed",
 		Help: "Gap-recovery VALIDATIONS that detected remaining gaps — one per failed validation, independent of hole size. For the size, see gap_recovery_missing_buckets.",
@@ -669,6 +930,14 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		Help:    "Milliseconds between issuing the seed klines request and applying its open bucket — the irreducible uncovered window",
 		Buckets: []float64{10, 25, 50, 100, 200, 400, 800, 1600, 3200},
 	}, []string{labelExchange, labelMarketType, labelTimeframe})
+	targetedValidation := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "gap_recovery_targeted_validation_total",
+		Help: "Targeted-repair validation outcomes by closed reason enum. No bucket/symbol label keeps cardinality bounded.",
+	}, []string{labelResult})
+	gapRecoveryTerminal := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "gap_recovery_terminal_total",
+		Help: "Gap-recovery repairs that reached a terminal state, by reason (max_attempts, confirmed_empty).",
+	}, []string{labelReason})
 
 	p.recovery = recovery.Metrics{
 		ValidationTotal:         func(ex, mt, result string) { validationTotal.WithLabelValues(ex, mt, result).Inc() },
@@ -681,6 +950,23 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		TargetedRepairTotal:     func(ex, mt, tf string) { targetedRepair.WithLabelValues(ex, mt, tf).Inc() },
 		OpenBucketSnapshotLagMs: func(ex, mt, tf string, lagMs float64) {
 			openBucketSnapshotLag.WithLabelValues(ex, mt, tf).Observe(lagMs)
+		},
+		TargetedValidationTotal: func(result string) {
+			targetedValidation.WithLabelValues(result).Inc()
+		},
+		TerminalTotal: func(reason string) {
+			gapRecoveryTerminal.WithLabelValues(reason).Inc()
+		},
+	}
+
+	// Derivatives HTTP batch route: series unavailability by timeframe/reason (no symbol label).
+	derivativesSeriesUnavailable := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "derivatives_series_unavailable_total",
+		Help: "Derivatives batch series read failures by timeframe and reason (closed reason set; no symbol label).",
+	}, []string{labelTimeframe, labelReason})
+	p.marketData = httpapi.MarketDataMetrics{
+		SeriesUnavailableTotal: func(timeframe, reason string) {
+			derivativesSeriesUnavailable.WithLabelValues(timeframe, reason).Inc()
 		},
 	}
 
@@ -730,23 +1016,32 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		// ── Binance ──────────────────────────────────────────────────────
 		goroutinesTotal, reconnectAttempts, reconnectFailures, disconnectCause,
 		lastMessageAge, partitionStale, healthState, messagesIn, tradesDropped,
-		tradesIngested, reconnectSignalsDropped, resubscribeIncomplete,
-		resubscribeUnverified, dynamicSubscribeDeferred, starvationSuppressed,
+		tradesDroppedClassified, tradesIngested, reconnectSignalsDropped, resubscribeIncomplete,
+		resubscribeUnverified, dynamicSubscribeDeferred, starvationSuppressed, edgeBanned, pongErrors,
 		klineFramesTotal, klineFramesRejected, klineSymbolsAttached, klinePartitionFrames, klineRoute,
+		klineHandlerDuration, klinePongRTT, klinePongProcessingDelay, klinePingOutstanding,
+		klinePartitionRestart, klinePartitionRedialFailure,
 		// ── Realtime ─────────────────────────────────────────────────────
-		realtimeDropped,
+		realtimeDropped, realtimeQueueDepth, realtimeOldestPendingAge,
 		// ── Coverage ──────────────────────────────────────────────────────
 		symbolsConfigured, symbolsEffective,
+		// ── Membership census ────────────────────────────────────────────
+		membershipSubscribed, membershipAttached, membershipMuted, membershipMonitored,
+		membershipSlotSum, membershipWithoutProducer, membershipMultipleProducers,
+		membershipAttachedNotSubscribed, membershipSubscribedNotAttached,
 		// ── Derivatives adapters ──────────────────────────────────────────
 		lsrShareSumViolation, capabilityAbsent, derivativesColdDegraded, coldPipelineBlocked,
-		coldPipelinePendingRows, coldSeedNoopRows, coldFlushAge, seriesNonFinite,
+		coldPipelinePendingRows, coldPipelineQuarantinedDays, coldPipelineQuarantinedRows,
+		coldSeedNoopRows, coldFlushAge, coldPipelineDropped, coldDayFence,
+		coldPendingDepth, coldDurableFalse, seriesNonFinite,
+		hotWriterDepth, hotWriterOldestPending, hotWriterDropped, hotWriterFailed, hotWriterCoalesced,
 		// ── Candle engine ─────────────────────────────────────────────────
 		warmSeed, deltaInsideHorizon, appliedDeltaVolume, coldMissingBuckets,
 		coldSymbolsWithGaps, coldSymbolsExpected, coldSymbolsAbsent, durableRows,
 		durableMissingBuckets, durableColumnCovered, durableTimeframeCovered,
 		durableIncoherentFunding, durableDimensionsMeasured, foldSeedRevisions,
 		lateUpdate, seedMerge, seedRepairEvicted, seedRepairOutsideRetention,
-		coldAppendAborted,
+		coldAppendAborted, sanityViolation, openBucketMarkedIncomplete, gapMarkCleared,
 		// ── Derivatives collector ─────────────────────────────────────────
 		feedAvailable, feedRequest, collectedPoints, collectedSpan, historyPages,
 		fundingIntervalComparison, fundingIntervalMeasurement, fundingProfileEntries,
@@ -756,12 +1051,16 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		redisOccupancy, redisKeysWithoutTTL, redisKeysTotal, redisEvictedKeys, redisAlert,
 		// ── Ingestion ─────────────────────────────────────────────────────
 		tradesDiscarded, tradesMissing, tradesMissingTail, admittedVolume,
+		tradesBufferFill, tradesBufferMaxFill, tradesBufferCapacity, tradesBufferLastDrainAge,
+		workerBusySeconds, workerQueueDepth, workerInFlight,
 		// ── Netdiag ───────────────────────────────────────────────────────
 		reconnectScope,
 		// ── Recovery ──────────────────────────────────────────────────────
 		validationTotal, validationFailed, missingBuckets, periodicBackstop,
 		noProgress, suspendedSymbols, restBudgetDeferred, targetedRepair,
-		openBucketSnapshotLag,
+		openBucketSnapshotLag, targetedValidation, gapRecoveryTerminal,
+		// ── Derivatives HTTP ──────────────────────────────────────────────
+		derivativesSeriesUnavailable,
 		// ── App ───────────────────────────────────────────────────────────
 		coinalyzeCycleSeconds, coinalyzeCycleOverrun, bootBucketSettle, gappedBucketRepair,
 	}
@@ -789,6 +1088,9 @@ func (p *Provider) Streaming() streaming.Metrics { return p.streaming }
 
 // Binance returns the Binance adapter metrics port.
 func (p *Provider) Binance() binancesdk.Metrics { return p.binance }
+
+// BingX returns the BingX adapter drop-observability port.
+func (p *Provider) BingX() bingx.Metrics { return p.bingx }
 
 // Realtime returns the realtime edge metrics port.
 func (p *Provider) Realtime() realtime.Metrics { return p.realtime }
@@ -822,6 +1124,9 @@ func (p *Provider) Recovery() recovery.Metrics { return p.recovery }
 
 // HealthSink returns the health gauge sink.
 func (p *Provider) HealthSink() health.GaugeSink { return p.healthSink }
+
+// MarketDataMetrics returns the derivatives HTTP handler's observability port.
+func (p *Provider) MarketDataMetrics() httpapi.MarketDataMetrics { return p.marketData }
 
 // CoinalyzeCycleSeconds returns the Coinalyze cycle duration observer.
 func (p *Provider) CoinalyzeCycleSeconds() func(float64) { return p.coinalyzeCycleSeconds }

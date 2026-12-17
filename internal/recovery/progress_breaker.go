@@ -185,9 +185,23 @@ func newRESTBudget(ratePerSec, burst float64) *restBudget {
 	}
 }
 
+// priorityReserveFraction is the share of the burst kept for PRIORITY work. The bulk lane may only
+// spend tokens ABOVE it, so a saturated boot sweep cannot starve a proof read or an operator
+// reproof. The sustained refill rate is unchanged; the reserve is a floor on the SAME bucket, not
+// a second bucket.
+const priorityReserveFraction = 0.25
+
+// priorityReserve is the token floor protected from bulk work.
+func (b *restBudget) priorityReserve() float64 {
+	return b.burst * priorityReserveFraction
+}
+
 // allow reports whether one REST call may proceed now, consuming a token if so.
 // It refills tokens based on elapsed wall-clock time, capped at burst.
-func (b *restBudget) allow() bool {
+//
+// PRIORITY work may draw the bucket down to zero. BULK work must leave one full token above the
+// priority reserve, so it consumes only the surplus and never the reserve itself.
+func (b *restBudget) allow(priority bool) bool {
 	if b.ratePerSec <= 0 {
 		return true
 	}
@@ -208,9 +222,12 @@ func (b *restBudget) allow() bool {
 		b.last = now
 	}
 
-	if b.tokens >= 1 {
-		b.tokens--
-		return true
+	if b.tokens < 1 {
+		return false
 	}
-	return false
+	if !priority && b.tokens-1 < b.priorityReserve() {
+		return false
+	}
+	b.tokens--
+	return true
 }

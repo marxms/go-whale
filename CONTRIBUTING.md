@@ -18,7 +18,7 @@ diff.
 
 ## Setup
 
-Requirements: Go 1.26.10 (the `toolchain` directive lets Go download it), Redis
+Requirements: Go 1.26.12 (the `toolchain` directive lets Go download it), Redis
 8.x, and Python 3 for the import-boundary gate. QuestDB is only needed for the
 integration suite.
 

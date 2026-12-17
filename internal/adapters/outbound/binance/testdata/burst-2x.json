@@ -1,0 +1,12 @@
+{
+  "source": "synthetic 2x burst stress fixture: replay rate 10364 trades/s over 10364 trades against a resolved cap of 12000, derived from a measured 5182 trades/s peak",
+  "exchange": "binance",
+  "marketType": "future",
+  "symbol": "SNDK/USDT",
+  "partition": 0,
+  "measuredPeakBurstPerSec": 5182,
+  "ratePerSec": 10364,
+  "multiplier": 2,
+  "burstTrades": 10364,
+  "resolvedCap": 12000
+}
