@@ -97,7 +97,8 @@ func (s *DerivativesRedisStore) GetCanonicalReading(ctx context.Context, exchang
 		return nil, err
 	}
 	if baseline == nil {
-		return nil, fmt.Errorf("coarse derivatives: canonical baseline unavailable for %s %s", symbol, timeframe)
+		return nil, fmt.Errorf("coarse derivatives: baseline unavailable for %s %s: %w",
+			symbol, timeframe, derivatives.ErrCanonicalBaselineUnavailable)
 	}
 	return baseline, nil
 }

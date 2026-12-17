@@ -2,6 +2,9 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -79,6 +82,60 @@ type deadlineBatchStore struct{ mockDerivativesStore }
 
 func (s *deadlineBatchStore) GetSnapshotSeries(context.Context, string, string, string, string, int) ([]*derivatives.DerivativesSnapshot, error) {
 	return nil, context.DeadlineExceeded
+}
+
+// A canonical baseline that has not been built yet (new symbol / unsupported period) is a
+// declared absence, not an incident. The real Redis store wraps this sentinel; the handler must
+// keep it below ERROR while a genuine store failure still logs at ERROR.
+func TestDerivativesBatchCanonicalBaselineContract(t *testing.T) {
+	cases := []struct {
+		name       string
+		failure    error
+		wantError  bool
+		wantReason string
+	}{
+		{
+			name:       "baseline not built yet",
+			failure:    fmt.Errorf("coarse derivatives: baseline unavailable: %w", derivatives.ErrCanonicalBaselineUnavailable),
+			wantError:  false,
+			wantReason: "series_unavailable",
+		},
+		{
+			name:       "store failure",
+			failure:    errors.New("redis connection refused"),
+			wantError:  true,
+			wantReason: "series_unavailable",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &canonicalRouteStore{failure: tc.failure}
+			log, sink := logger.NewCapture(logger.LevelDebug)
+			h := NewMarketDataHandler(store, store, store, "binance", "future",
+				candle.NewTimeframeRegistry([]string{"1w"}), log)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+				"/api/batch/derivatives-series?timeframe=1w&limit=3&symbols=BTC/USDT", nil)
+			rec := httptest.NewRecorder()
+			h.GetBatchDerivativesSeries(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+			}
+			level, ok := sink.LevelOf("derivatives batch: symbols failed")
+			if !ok {
+				t.Fatalf("no batch failure log emitted: %v", sink.Records())
+			}
+			if gotError := level == logger.LevelError; gotError != tc.wantError {
+				t.Fatalf("log level = %s, want error=%v", level, tc.wantError)
+			}
+			var response BatchDerivativesSeriesEnvelope
+			if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if got := response.Normalized["BTC/USDT"].UnavailableReason; got != tc.wantReason {
+				t.Fatalf("unavailable reason = %q, want %q", got, tc.wantReason)
+			}
+		})
+	}
 }
 
 func TestDerivativesMetricTimeframeIsBoundedToRegistry(t *testing.T) {

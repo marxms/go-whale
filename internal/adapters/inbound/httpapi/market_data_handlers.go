@@ -299,7 +299,8 @@ func (h *MarketDataHandler) readBatchSymbol(ctx context.Context, exchange, marke
 		cause := normalizedFailureReason(ctx, err, "series")
 		axis := NormalizedAxis{State: "immature", Reason: cause}
 		result.reading = NormalizedReading{UnavailableReason: cause, OpenInterest: axis, LongShortRatio: axis, Price: axis}
-		result.expectedUnavailable = errors.Is(err, errCanonicalRulerUnavailable)
+		result.expectedUnavailable = errors.Is(err, errCanonicalRulerUnavailable) ||
+			errors.Is(err, derivatives.ErrCanonicalBaselineUnavailable)
 		return result
 	}
 	if len(result.snapshots) != 0 {
