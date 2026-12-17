@@ -355,8 +355,31 @@ func (a *App) restartKlineFeedIfSilent(ctx context.Context, exchangeID, marketTy
 		if faulted {
 			return a.restartKlinePartition(ctx, exchangeID, marketType, scoped, faultStat, faultMembers, "transport fault")
 		}
-		if stat, members, found := scoped.SilentPartition(binancesdk.KlineSilenceLimitSeconds); found {
-			return a.restartKlinePartition(ctx, exchangeID, marketType, scoped, stat, members, "silence")
+		now := time.Now()
+		if lister, ok := feed.(silentPartitionsKlineFeed); ok {
+			candidates := lister.SilentPartitions(binancesdk.KlineSilenceLimitSeconds)
+			if len(candidates) > 0 {
+				for _, candidate := range candidates {
+					if a.silentPartitionHasTradeEvidence(exchangeID, marketType, candidate.Members, now) {
+						delete(a.klineSilenceHeldLogAt, candidate.Stat.ID)
+						if a.restartKlinePartition(ctx, exchangeID, marketType, scoped, candidate.Stat, candidate.Members, "silence") {
+							return true
+						}
+						// A backing-off or failing redial owns its own episode; it must not
+						// consume the tick for another trading silent partition.
+						continue
+					}
+					a.logSilenceHeldOpen(now, exchangeID, marketType, candidate)
+				}
+				return false
+			}
+		} else if stat, members, found := scoped.SilentPartition(binancesdk.KlineSilenceLimitSeconds); found {
+			if a.silentPartitionHasTradeEvidence(exchangeID, marketType, members, now) {
+				delete(a.klineSilenceHeldLogAt, stat.ID)
+				return a.restartKlinePartition(ctx, exchangeID, marketType, scoped, stat, members, "silence")
+			}
+			a.logSilenceHeldOpen(now, exchangeID, marketType, binancesdk.SilentPartitionCandidate{Stat: stat, Members: members})
+			return false
 		}
 	}
 	switch {
@@ -415,6 +438,7 @@ func (a *App) restartKlineFeedIfSilent(ctx context.Context, exchangeID, marketTy
 	a.klinePendingAttach = nil
 	// A fresh feed numbers its partitions from scratch, so the old episodes cannot be matched to it.
 	a.klinePartitionEpisodes = nil
+	a.klineSilenceHeldLogAt = nil
 	a.publishKlineSnapshotLocked()
 
 	// THE HOLE THE RESTART JUST LEFT, HEALED THE WAY THE PROCESS RESTART ALREADY HEALS ITS OWN.
@@ -445,6 +469,58 @@ func (a *App) restartKlineFeedIfSilent(ctx context.Context, exchangeID, marketTy
 type partitionScopedKlineFeed interface {
 	SilentPartition(float64) (binancesdk.PartitionStat, []string, bool)
 	RestartPartition(int) error
+}
+
+// silentPartitionsKlineFeed lists all silent partitions with a live sister. Unlike
+// SilentPartition, which names only the oldest, it lets the watchdog examine each victim's recent
+// trade evidence instead of letting a quiet partition hide a trading one.
+type silentPartitionsKlineFeed interface {
+	SilentPartitions(float64) []binancesdk.SilentPartitionCandidate
+}
+
+// tradeRecencySource reads the newest admitted trade timestamp for one stream. The handler
+// implements it in production; tests can inject a controlled source.
+type tradeRecencySource interface {
+	LastTradeTimestamp(exchange, marketType, symbol string) (int64, bool)
+}
+
+// silentPartitionHasTradeEvidence reports whether any member of a silent partition traded within
+// the silence limit. Without a source (handler unwired) the legacy restart-on-silence stands;
+// with a source and no recent trade, silence is market quiet, not a lost producer.
+func (a *App) silentPartitionHasTradeEvidence(exchangeID, marketType string, members []string, now time.Time) bool {
+	source := a.tradeRecency
+	if source == nil {
+		if a.handler == nil {
+			return true
+		}
+		source = a.handler
+	}
+	if len(members) == 0 {
+		return true
+	}
+	cutoffMs := now.UnixMilli() - int64(binancesdk.KlineSilenceLimitSeconds)*1000
+	for _, symbol := range members {
+		if ts, ok := source.LastTradeTimestamp(exchangeID, marketType, symbol); ok && ts >= cutoffMs {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) logSilenceHeldOpen(now time.Time, exchangeID, marketType string, candidate binancesdk.SilentPartitionCandidate) {
+	if a.klineSilenceHeldLogAt == nil {
+		a.klineSilenceHeldLogAt = make(map[int]time.Time)
+	}
+	if last, ok := a.klineSilenceHeldLogAt[candidate.Stat.ID]; ok && now.Sub(last) < 5*time.Minute {
+		return
+	}
+	a.klineSilenceHeldLogAt[candidate.Stat.ID] = now
+	a.logger().Warn("kline feed: silence without recent trades; monitoring instead of restarting",
+		"partition_id", candidate.Stat.ID,
+		"exchange", exchangeID,
+		"market_type", marketType,
+		"symbols", len(candidate.Members),
+		"silent_seconds", candidate.Stat.LastFrameAge.Seconds())
 }
 
 // klineRestartCause maps the watchdog's restart trigger onto the bounded metric cause label.

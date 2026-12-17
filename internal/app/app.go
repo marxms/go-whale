@@ -70,6 +70,9 @@ type App struct {
 	// RestartPartition preserves across a redial. Only that partition's entry is cleared when it
 	// delivers a frame again.
 	klinePartitionEpisodes map[int]*klinePartitionEpisode
+	// klineSilenceHeldLogAt throttles the warning for a silent partition held open because its
+	// symbols show no recent trade; without it a quiet one-symbol partition logs every 30s.
+	klineSilenceHeldLogAt map[int]time.Time
 	// Health probes must NEVER block on klineMu: the watchdog holds it across Stop/Start, whose
 	// dials are bounded at 40 s, while the compose healthcheck times out at 3 s. These atomics
 	// publish the last coherent state; a probe TRYs the lock and falls back to them.
@@ -100,6 +103,8 @@ type App struct {
 	qdbStore     *questdb.Store
 	derivStore   *redisstore.DerivativesRedisStore
 	handler      *ingestion.StreamTradeHandler
+	// tradeRecency overrides the handler for tests; nil reads a.handler.
+	tradeRecency tradeRecencySource
 	manager      *ingestion.HybridManager
 	// discovery resolves the venue symbol universe. It is a port so the core
 	// does not depend on the adapter that implements the liquidity ranking.

@@ -214,6 +214,179 @@ func TestWatchdogRestartsOnlyTheSilentPartition(t *testing.T) {
 	}
 }
 
+// A silent partition whose symbols show no trade within the silence window is market quiet, not
+// a lost producer. The watchdog must hold it open; once a trade arrives and the frames are still
+// missing, the same partition must be restarted and marked.
+func TestWatchdogHoldsSilentPartitionWithoutRecentTrade(t *testing.T) {
+	ce := engine.NewCandleEngine(map[string]int{"default": 16})
+	const bucket = int64(1_790_000_100_000)
+	symbols := []string{"BTC/USDT", "ETH/USDT"}
+	for _, s := range symbols {
+		ce.UpdateCandle("binance", "future", s, binancesdk.KlineFeedInterval, watchdogCandle(bucket, 8))
+	}
+
+	old := &controlledKlineFeed{
+		have:            true,
+		silent:          90,
+		partitionSilent: true,
+		victim:          binancesdk.PartitionStat{ID: 7, Symbols: 2, LastFrameAge: 90 * time.Second},
+		victimMembers:   []string{"BTC/USDT", "ETH/USDT"},
+	}
+	tradeAt := time.Now().Add(-2 * time.Minute).UnixMilli()
+	a := &App{
+		candleEngine: ce, streamCtx: context.Background(), klineFeed: old,
+		klineScope: "binance:future", klineSymbols: symbols,
+		tradeRecency: tradeRecencyFunc(func(exchange, marketType, symbol string) (int64, bool) {
+			if exchange != "binance" || marketType != "future" {
+				return 0, false
+			}
+			return tradeAt, true
+		}),
+	}
+
+	if a.restartKlineFeedIfSilent(t.Context(), "binance", "future") {
+		t.Fatal("watchdog asked the loop to stop")
+	}
+	if len(old.restartedParts) != 0 || old.stopped {
+		t.Fatalf("quiet market restarted a partition: restarts=%v stopped=%v", old.restartedParts, old.stopped)
+	}
+	for _, s := range symbols {
+		if got := ce.GetCandlesAsc("binance", "future", s, binancesdk.KlineFeedInterval, 0); len(got) != 1 || got[0].HasGap {
+			t.Fatalf("%s marked by held-open silence: %+v", s, got)
+		}
+	}
+
+	tradeAt = time.Now().UnixMilli()
+	if a.restartKlineFeedIfSilent(t.Context(), "binance", "future") {
+		t.Fatal("watchdog asked the loop to stop")
+	}
+	if !reflect.DeepEqual(old.restartedParts, []int{7}) {
+		t.Fatalf("restarted partitions = %v, want [7] once trades resumed", old.restartedParts)
+	}
+	for _, s := range symbols {
+		got := ce.GetCandlesAsc("binance", "future", s, binancesdk.KlineFeedInterval, 0)
+		if len(got) != 1 || !got[0].HasGap {
+			t.Fatalf("%s not marked across restart with trading active: %+v", s, got)
+		}
+	}
+}
+
+// A quiet oldest partition must not hide a younger silent partition whose symbols are trading.
+func TestWatchdogChecksAllSilentPartitions(t *testing.T) {
+	ce := engine.NewCandleEngine(map[string]int{"default": 16})
+	const bucket = int64(1_790_000_100_000)
+	symbols := []string{"BTC/USDT", "ETH/USDT"}
+	for _, s := range symbols {
+		ce.UpdateCandle("binance", "future", s, binancesdk.KlineFeedInterval, watchdogCandle(bucket, 8))
+	}
+
+	old := &silentListFeed{
+		controlledKlineFeed: &controlledKlineFeed{have: true, silent: 90, partitionSilent: true},
+		candidates: []binancesdk.SilentPartitionCandidate{
+			{
+				Stat:    binancesdk.PartitionStat{ID: 7, Symbols: 1, LastFrameAge: 90 * time.Second},
+				Members: []string{"BTC/USDT"},
+			},
+			{
+				Stat:    binancesdk.PartitionStat{ID: 8, Symbols: 1, LastFrameAge: 70 * time.Second},
+				Members: []string{"ETH/USDT"},
+			},
+		},
+	}
+	tradeAt := map[string]int64{
+		"BTC/USDT": time.Now().Add(-2 * time.Minute).UnixMilli(),
+		"ETH/USDT": time.Now().UnixMilli(),
+	}
+	a := &App{
+		candleEngine: ce, streamCtx: context.Background(), klineFeed: old,
+		klineScope: "binance:future", klineSymbols: symbols,
+		tradeRecency: tradeRecencyFunc(func(_, _, symbol string) (int64, bool) {
+			ts, ok := tradeAt[symbol]
+			return ts, ok
+		}),
+	}
+
+	if a.restartKlineFeedIfSilent(t.Context(), "binance", "future") {
+		t.Fatal("watchdog asked the loop to stop")
+	}
+	if !reflect.DeepEqual(old.restartedParts, []int{8}) {
+		t.Fatalf("restarted partitions = %v, want [8] (quiet oldest must not hide trading victim)", old.restartedParts)
+	}
+	if got := ce.GetCandlesAsc("binance", "future", "BTC/USDT", binancesdk.KlineFeedInterval, 0); len(got) != 1 || got[0].HasGap {
+		t.Fatalf("BTC/USDT marked despite no recent trade: %+v", got)
+	}
+	if got := ce.GetCandlesAsc("binance", "future", "ETH/USDT", binancesdk.KlineFeedInterval, 0); len(got) != 1 || !got[0].HasGap {
+		t.Fatalf("ETH/USDT not marked across its restart: %+v", got)
+	}
+}
+
+type tradeRecencyFunc func(exchange, marketType, symbol string) (int64, bool)
+
+func (f tradeRecencyFunc) LastTradeTimestamp(exchange, marketType, symbol string) (int64, bool) {
+	return f(exchange, marketType, symbol)
+}
+
+type silentListFeed struct {
+	*controlledKlineFeed
+	candidates []binancesdk.SilentPartitionCandidate
+	restartErr map[int]error
+}
+
+func (f *silentListFeed) SilentPartitions(float64) []binancesdk.SilentPartitionCandidate {
+	return f.candidates
+}
+
+func (f *silentListFeed) RestartPartition(id int) error {
+	f.restartedParts = append(f.restartedParts, id)
+	return f.restartErr[id]
+}
+
+func TestWatchdogDoesNotStarveAnotherTradingSilentPartitionWhenFirstRedialFails(t *testing.T) {
+	ce := engine.NewCandleEngine(map[string]int{"default": 16})
+	const bucket = int64(1_790_000_100_000)
+	symbols := []string{"BTC/USDT", "ETH/USDT"}
+	for _, s := range symbols {
+		ce.UpdateCandle("binance", "future", s, binancesdk.KlineFeedInterval, watchdogCandle(bucket, 8))
+	}
+
+	old := &silentListFeed{
+		controlledKlineFeed: &controlledKlineFeed{have: true, silent: 90, partitionSilent: true},
+		candidates: []binancesdk.SilentPartitionCandidate{
+			{
+				Stat:    binancesdk.PartitionStat{ID: 7, Symbols: 1, LastFrameAge: 90 * time.Second},
+				Members: []string{"BTC/USDT"},
+			},
+			{
+				Stat:    binancesdk.PartitionStat{ID: 8, Symbols: 1, LastFrameAge: 70 * time.Second},
+				Members: []string{"ETH/USDT"},
+			},
+		},
+		restartErr: map[int]error{7: errors.New("edge down")},
+	}
+	tradeAt := map[string]int64{
+		"BTC/USDT": time.Now().UnixMilli(),
+		"ETH/USDT": time.Now().UnixMilli(),
+	}
+	a := &App{
+		candleEngine: ce, streamCtx: context.Background(), klineFeed: old,
+		klineScope: "binance:future", klineSymbols: symbols,
+		tradeRecency: tradeRecencyFunc(func(_, _, symbol string) (int64, bool) {
+			ts, ok := tradeAt[symbol]
+			return ts, ok
+		}),
+	}
+
+	if a.restartKlineFeedIfSilent(t.Context(), "binance", "future") {
+		t.Fatal("watchdog asked the loop to stop")
+	}
+	if !reflect.DeepEqual(old.restartedParts, []int{7, 8}) {
+		t.Fatalf("restarted partitions = %v, want attempts [7,8]: a failed first redial must not starve the next trading victim", old.restartedParts)
+	}
+	if got := ce.GetCandlesAsc("binance", "future", "ETH/USDT", binancesdk.KlineFeedInterval, 0); len(got) != 1 || !got[0].HasGap {
+		t.Fatalf("ETH/USDT not marked by its attempted restart: %+v", got)
+	}
+}
+
 // When every partition is silent the partition-scoped path must decline and the fleet restart must
 // run: healing one partition per tick would leave the rest dead behind a healthy-looking log.
 func TestWatchdogFallsBackToFleetRestartWhenNoSisterIsAlive(t *testing.T) {

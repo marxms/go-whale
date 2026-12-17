@@ -413,34 +413,39 @@ func (f *KlineFeed) PartitionStats() []PartitionStat {
 	now := time.Now().UnixMilli()
 	out := make([]PartitionStat, 0, len(f.parts))
 	for _, part := range f.parts {
-		evidence := part.closeEvidence()
-		silent := 0
-		if float64(now-part.lastFrameAt.Load())/1000 >= KlineSilenceLimitSeconds {
-			silent = part.symbols
-		}
-		out = append(out, PartitionStat{
-			ID:                 part.client.ID,
-			Symbols:            part.symbols,
-			Frames:             part.frames.Load(),
-			LastFrameAge:       time.Duration(now-part.lastFrameAt.Load()) * time.Millisecond,
-			Reconnects:         part.reconnects.Load(),
-			Restores:           part.restores.Load(),
-			LastCloseAtMs:      part.lastCloseAt.Load(),
-			SilentSymbols:      silent,
-			LastCloseCode:      evidence.code,
-			LastCloseCause:     evidence.cause,
-			LastCloseDialAge:   evidence.dialAge,
-			LastCloseStreams:   evidence.streams,
-			LastCloseSisterAge: evidence.sisterAge,
-			HandlerP99BucketMs: part.client.HandlerP99BucketMs(),
-			PongRTTP99Ms:       part.client.PongRTTP99Ms(),
-			Redials:            part.redials.Load(),
-			LastCloseAge:       durationSince(evidence.closeAtMs, now),
-			FirstCause:         evidence.firstCause,
-			FirstCauseAge:      durationSince(evidence.firstCauseAtMs, now),
-		})
+		silent := float64(now-part.lastFrameAt.Load())/1000 >= KlineSilenceLimitSeconds
+		out = append(out, partitionStatAt(part, now, silent))
 	}
 	return out
+}
+
+func partitionStatAt(part *klinePartition, now int64, silent bool) PartitionStat {
+	evidence := part.closeEvidence()
+	silentSymbols := 0
+	if silent {
+		silentSymbols = part.symbols
+	}
+	return PartitionStat{
+		ID:                 part.client.ID,
+		Symbols:            part.symbols,
+		Frames:             part.frames.Load(),
+		LastFrameAge:       time.Duration(now-part.lastFrameAt.Load()) * time.Millisecond,
+		Reconnects:         part.reconnects.Load(),
+		Restores:           part.restores.Load(),
+		LastCloseAtMs:      part.lastCloseAt.Load(),
+		SilentSymbols:      silentSymbols,
+		LastCloseCode:      evidence.code,
+		LastCloseCause:     evidence.cause,
+		LastCloseDialAge:   evidence.dialAge,
+		LastCloseStreams:   evidence.streams,
+		LastCloseSisterAge: evidence.sisterAge,
+		HandlerP99BucketMs: part.client.HandlerP99BucketMs(),
+		PongRTTP99Ms:       part.client.PongRTTP99Ms(),
+		Redials:            part.redials.Load(),
+		LastCloseAge:       durationSince(evidence.closeAtMs, now),
+		FirstCause:         evidence.firstCause,
+		FirstCauseAge:      durationSince(evidence.firstCauseAtMs, now),
+	}
 }
 
 func durationSince(ms, nowMs int64) time.Duration {
@@ -530,52 +535,64 @@ func (f *KlineFeed) freshestSisterAge(exclude *klinePartition) time.Duration {
 	return time.Duration(best) * time.Millisecond
 }
 
-// SilentPartition reports the ONE partition that has been silent past limitSeconds while at least
-// one sister is still delivering, together with its members.
+// SilentPartitionCandidate pairs a silent partition's published stat with its members.
+type SilentPartitionCandidate struct {
+	Stat    PartitionStat
+	Members []string
+}
+
+// SilentPartitions reports every partition silent past limitSeconds while at least one sister is
+// still delivering, oldest first.
 //
-// It reports false when nothing is silent, and ALSO when every partition is silent: that is a fleet
+// It returns nil when nothing is silent, and ALSO when every partition is silent: that is a fleet
 // problem, and restarting one partition would leave the rest dead while the next tick restarts
 // another one. The distinction is the whole point. Production measured 11 fleet restarts in 6h,
 // each marking 500 buckets while only 334 symbols rode the silent connection — the healthy sister
 // was closed, its counters reset and its symbols marked for a fault that was not theirs.
-func (f *KlineFeed) SilentPartition(limitSeconds float64) (PartitionStat, []string, bool) {
+//
+// All silent partitions are returned, not only the oldest: deciding that the oldest has no recent
+// trade must not hide a second silent partition whose symbols are trading.
+func (f *KlineFeed) SilentPartitions(limitSeconds float64) []SilentPartitionCandidate {
 	f.mu.Lock()
 	parts := append([]*klinePartition(nil), f.parts...)
 	f.mu.Unlock()
 	if len(parts) < 2 {
-		return PartitionStat{}, nil, false
+		return nil
 	}
 	now := time.Now().UnixMilli()
-	var worst *klinePartition
 	fresh := 0
+	silent := make([]*klinePartition, 0, len(parts))
 	for _, p := range parts {
 		if float64(now-p.lastFrameAt.Load())/1000 < limitSeconds {
 			fresh++
 			continue
 		}
-		if worst == nil || p.lastFrameAt.Load() < worst.lastFrameAt.Load() {
-			worst = p
-		}
+		silent = append(silent, p)
 	}
-	if worst == nil || fresh == 0 {
+	if len(silent) == 0 || fresh == 0 {
+		return nil
+	}
+	sort.SliceStable(silent, func(i, j int) bool {
+		return silent[i].lastFrameAt.Load() < silent[j].lastFrameAt.Load()
+	})
+	out := make([]SilentPartitionCandidate, 0, len(silent))
+	for _, p := range silent {
+		out = append(out, SilentPartitionCandidate{
+			Stat:    partitionStatAt(p, now, true),
+			Members: append([]string(nil), p.members...),
+		})
+	}
+	return out
+}
+
+// SilentPartition reports the oldest partition that has been silent past limitSeconds while at
+// least one sister is still delivering, together with its members.
+func (f *KlineFeed) SilentPartition(limitSeconds float64) (PartitionStat, []string, bool) {
+	candidates := f.SilentPartitions(limitSeconds)
+	if len(candidates) == 0 {
 		return PartitionStat{}, nil, false
 	}
-	evidence := worst.closeEvidence()
-	return PartitionStat{
-		ID:                 worst.client.ID,
-		Symbols:            worst.symbols,
-		Frames:             worst.frames.Load(),
-		LastFrameAge:       time.Duration(now-worst.lastFrameAt.Load()) * time.Millisecond,
-		Reconnects:         worst.reconnects.Load(),
-		Restores:           worst.restores.Load(),
-		LastCloseAtMs:      worst.lastCloseAt.Load(),
-		SilentSymbols:      worst.symbols,
-		LastCloseCode:      evidence.code,
-		LastCloseCause:     evidence.cause,
-		LastCloseDialAge:   evidence.dialAge,
-		LastCloseStreams:   evidence.streams,
-		LastCloseSisterAge: evidence.sisterAge,
-	}, append([]string(nil), worst.members...), true
+	return candidates[0].Stat, candidates[0].Members, true
 }
 
 // FaultedPartition reports the ONE partition whose transport ended within maxAgeSeconds and has

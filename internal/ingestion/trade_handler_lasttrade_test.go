@@ -8,6 +8,7 @@ import (
 
 	"github.com/marxms/go-whale/internal/candle"
 	"github.com/marxms/go-whale/internal/ingestion/streaming"
+	"github.com/marxms/go-whale/internal/trade"
 )
 
 // THE GUARD THAT WAS HOLDING THE INDEX WAS NOT THE GUARD ANYONE WAS LOOKING AT.
@@ -58,6 +59,34 @@ func TestProcessCandleTrades_VenueOwnedAll_LastTradeStillWritten(t *testing.T) {
 	}
 	if store.lastCalls != 1 {
 		t.Fatalf("SetLastTrade calls = %d, want 1", store.lastCalls)
+	}
+}
+
+// Recent trade evidence is the latest admitted trade timestamp, not "ever delivered": the
+// watchdog must distinguish a quiet symbol from one whose tape is active while its kline
+// partition is silent.
+func TestLastTradeTimestamp_ReportsNewestAdmittedTrade(t *testing.T) {
+	handler := NewStreamTradeHandler(
+		&persistenceFailingStore{}, "binance", "future",
+		candle.NewTimeframeRegistry([]string{"5m"}),
+	)
+	if ts, ok := handler.LastTradeTimestamp("binance", "future", "BTC/USDT"); ok || ts != 0 {
+		t.Fatalf("unknown symbol reported a trade timestamp: ts=%d ok=%v", ts, ok)
+	}
+
+	ts := time.Now().Add(-2 * time.Minute).UnixMilli()
+	err := handler.HandleTradesWithContext(context.Background(), "binance", "future", "BTC/USDT", []trade.Trade{{
+		ID: "1", Symbol: "BTC/USDT", Timestamp: ts, Price: 100, Amount: 1, Side: trade.Buy,
+	}})
+	if err != nil {
+		t.Fatalf("HandleTradesWithContext: %v", err)
+	}
+	got, ok := handler.LastTradeTimestamp("binance", "future", "BTC/USDT")
+	if !ok || got != ts {
+		t.Fatalf("LastTradeTimestamp = (%d, %v), want (%d, true)", got, ok, ts)
+	}
+	if _, ok := handler.LastTradeTimestamp("binance", "future", "ETH/USDT"); ok {
+		t.Fatal("sibling symbol inherited BTC/USDT trade recency")
 	}
 }
 
