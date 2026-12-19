@@ -34,8 +34,7 @@ type SpotSDKClient struct {
 	config streaming.ClientConfig
 	log    *slog.Logger
 
-	// bufCap is the RESOLVED per-symbol trade buffer capacity (after the 0->30000
-	// fallback in NewSpotSDKClient) — the divisor in GetBufferFillRatio. See SDKClient.bufCap.
+	// bufCap is the resolved per-symbol trade buffer capacity; see SDKClient.bufCap.
 	bufCap int
 
 	wsConn *binancews.Connection
@@ -112,7 +111,7 @@ func NewSpotSDKClient(config streaming.ClientConfig, logs ...*slog.Logger) *Spot
 
 	bufferSize := config.TradeBufferSize
 	if bufferSize == 0 {
-		bufferSize = 30000
+		bufferSize = streaming.DefaultTradeBufferSize
 	}
 
 	client := &SpotSDKClient{
@@ -404,7 +403,7 @@ func (c *SpotSDKClient) tradeCallback(symbol string, partition int) binancews.Ha
 		if buf.Append(*domainTrade) {
 			if c.firstDropLog(trade.DropBufferOverflow, symbol, partition) {
 				logger.OrDiscard(c.log).Warn("spot trade buffer overflow; trade dropped (first for location)",
-					"symbol", symbol, "partition", partition, "cap", c.config.TradeBufferSize)
+					"symbol", symbol, "partition", partition, "cap", c.bufCap)
 			}
 			c.recordDrop(trade.DropBufferOverflow, symbol, partition)
 			return

@@ -9,10 +9,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/marxms/go-whale/internal/ingestion/streaming"
 	"github.com/marxms/go-whale/internal/market"
+	"github.com/marxms/go-whale/internal/trade"
 )
 
 // Config is the resolved process configuration after YAML, environment and defaults.
@@ -409,7 +412,7 @@ func applyDefaults(cfg *Config) {
 		cfg.MaxConnectionsPerIP = 60
 	}
 	if cfg.TradeBufferSize == 0 {
-		cfg.TradeBufferSize = 5000
+		cfg.TradeBufferSize = streaming.DefaultTradeBufferSize
 	}
 
 	// Derivatives defaults — NO TTL, retention by ZSET cap only.
@@ -543,13 +546,20 @@ func Validate(cfg Config) error {
 		seen[key] = true
 	}
 
-	// Advisory trade buffer memory guard — never fatal.
-	// Candle struct ≈ 136 bytes (8 float64 + 4 int64 + 1 bool + padding).
-	// 10_000_000 slots ≈ 1.36 GB. Warn at ~370 MB (2_700_000 slots).
+	// Advisory memory estimate, never fatal: struct-only worst case for the configured
+	// capacity times symbols (string payloads excluded). Warn above 512 MiB; the default
+	// 12000 x 500 layout stays below it.
+	if cfg.TradeBufferSize < 0 {
+		return fmt.Errorf("trade_buffer_size must be >= 0")
+	}
+	tradeStructBytes := int(unsafe.Sizeof(trade.Trade{}))
 	tradeBufferUsage := cfg.TradeBufferSize * cfg.MaxSymbolsPerInstance
-	if tradeBufferUsage > 2_700_000 {
-		memMB := tradeBufferUsage * 136 / (1024 * 1024)
-		log.Printf("WARN: high trade buffer memory usage estimated: %d slots (~%d MB) (trade_buffer_size=%d * max_symbols=%d)", tradeBufferUsage, memMB, cfg.TradeBufferSize, cfg.MaxSymbolsPerInstance)
+	if tradeBufferUsage > 0 && tradeStructBytes > 0 {
+		worstCaseBytes := tradeBufferUsage * tradeStructBytes
+		if worstCaseBytes > 512<<20 {
+			memMB := worstCaseBytes / (1024 * 1024)
+			log.Printf("WARN: high trade buffer worst-case memory estimate: %d slots (~%d MiB struct-only) (trade_buffer_size=%d * max_symbols=%d)", tradeBufferUsage, memMB, cfg.TradeBufferSize, cfg.MaxSymbolsPerInstance)
+		}
 	}
 
 	return nil

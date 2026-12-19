@@ -30,7 +30,7 @@ type RedisConfig struct {
 type StreamConfig struct {
 	MaxSymbolsPerInstance int `yaml:"max_symbols_per_instance" json:"max_symbols_per_instance"`
 	MaxConnectionsPerIP   int `yaml:"max_connections_per_ip" json:"max_connections_per_ip"`
-	TradeBufferSize       int `yaml:"trade_buffer_size" json:"trade_buffer_size"` // Per-symbol trade buffer (default: 5000)
+	TradeBufferSize       int `yaml:"trade_buffer_size" json:"trade_buffer_size"` // Per-symbol trade buffer (default: 12000)
 }
 
 // ExchangeLimitsConfig defines per-exchange/market stream balancing limits.

@@ -21,19 +21,15 @@ type TradeBuffer struct {
 
 // NewTradeBuffer creates a new buffer for the given symbol and capacity.
 //
-// Only the first tradeInitialPrealloc slots are pre-allocated. The 2026-11-23
-// production tuning raised the cap to 12000 for a gap-recovery burst; allocating
-// the full cap for all 500 symbols pushed the GC headroom into the degraded
-// band. The slice still grows to cap, so the burst guarantee is unchanged.
+// Only the first streaming.TradeInitialPrealloc slots are pre-allocated; the slice still
+// grows to capacity on demand.
 func NewTradeBuffer(symbol string, capacity int) *TradeBuffer {
 	initial := capacity
-	if initial > tradeInitialPrealloc {
-		initial = tradeInitialPrealloc
+	if initial > streaming.TradeInitialPrealloc {
+		initial = streaming.TradeInitialPrealloc
 	}
 	return &TradeBuffer{symbol: symbol, cap: capacity, trades: make([]trade.Trade, 0, initial)}
 }
-
-const tradeInitialPrealloc = 500
 
 // Append adds a trade and reports whether THIS trade was DROPPED.
 //
@@ -47,9 +43,7 @@ const tradeInitialPrealloc = 500
 // "we ingested fewer trades" indistinguishable from "a buffer filled once", which is the
 // only discrimination trades_dropped_total exists to provide.
 //
-// Drop BEHAVIOR: at capacity the TRIGGERING (newest) trade is discarded — drop-newest, not
-// a ring buffer. In production the cap is large (default 30000) and the buffer drains every
-// scheduler tick, so a true drop is rare (~299 in 7d).
+// At capacity the newest trade (the triggering one) is discarded, not the oldest.
 func (b *TradeBuffer) Append(trade trade.Trade) (dropped bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

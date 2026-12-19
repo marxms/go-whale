@@ -5,15 +5,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/marxms/go-whale/internal/ingestion/streaming"
 	"github.com/marxms/go-whale/internal/trade"
 )
 
-// TestTradeBuffer_Append_HonorsCap pins the return value to DROPPED, not to at-capacity.
-//
-// Both callers spend that return as "this trade was lost" — they increment
-// trades_dropped_total and log an overflow — so an append that reaches cap and stores its
-// trade must not report a drop: that would charge one phantom drop against a trade that is
-// right there in the next flush.
+// TestTradeBuffer_Append_HonorsCap asserts the return means DROPPED: reaching capacity
+// stores the trade and must not report a loss.
 func TestTradeBuffer_Append_HonorsCap(t *testing.T) {
 	buf := NewTradeBuffer("BTCUSDT", 3)
 
@@ -57,8 +54,8 @@ func TestTradeBuffer_Append_HonorsCap(t *testing.T) {
 
 func TestTradeBuffer_PreallocIsBoundedButGrowsToCap(t *testing.T) {
 	buf := NewTradeBuffer("SNDKUSDT", 12000)
-	if got := cap(buf.trades); got != tradeInitialPrealloc {
-		t.Fatalf("prealloc=%d, want %d — a high cap must not pre-allocate 12000 per symbol", got, tradeInitialPrealloc)
+	if got := cap(buf.trades); got != streaming.TradeInitialPrealloc {
+		t.Fatalf("prealloc=%d, want %d — a high cap must not pre-allocate 12000 per symbol", got, streaming.TradeInitialPrealloc)
 	}
 	for index := 0; index < 12000; index++ {
 		if buf.Append(trade.Trade{ID: strconv.Itoa(index)}) {
@@ -195,8 +192,9 @@ func TestBufferManager_ConcurrentAccess(t *testing.T) {
 //
 // Per-buffer retention is therefore the symbol's historical HIGH-WATER MARK, a value that only
 // rises: a symbol that had a burst of 5,000 trades and now receives 10 per flush keeps 4,990
-// slots of live strings forever. With trade_buffer_size=5000 and ~500 symbols the worst case
-// is 2.5 M stale trades holding up to 7.5 M string objects.
+// slots of live strings forever. With trade_buffer_size=12000 and ~500 symbols the worst case
+// is 6 M stale trades holding up to 18 M string objects if every symbol bursts once (prealloc
+// starts at 500 slots/symbol; only a symbol that fills grows to the cap).
 //
 // This matters because live heap is the target the GC pacer pursues: heap that does not die
 // becomes repeated scanning, and live-heap growth is what crossed GOMEMLIMIT in the GC-thrash

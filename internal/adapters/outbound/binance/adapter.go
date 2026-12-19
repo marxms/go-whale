@@ -40,10 +40,8 @@ type SDKClient struct {
 	config streaming.ClientConfig
 	log    *slog.Logger
 
-	// bufCap is the RESOLVED per-symbol trade buffer capacity (after the 0->30000
-	// fallback in NewSDKClient) — the divisor in GetBufferFillRatio. Dividing by
-	// config.TradeBufferSize directly produced +Inf when unset (the resolved cap was
-	// only stored inside BufferManager), pinning the adaptive scheduler to minProcessDelay.
+	// bufCap is the resolved per-symbol trade buffer capacity; GetBufferFillRatio divides
+	// by it because config.TradeBufferSize is 0 when the default was applied.
 	bufCap int
 
 	// Binance WebSocket transport. Reconnection remains application-owned.
@@ -160,7 +158,7 @@ func NewSDKClient(config streaming.ClientConfig, logs ...*slog.Logger) *SDKClien
 
 	bufferSize := config.TradeBufferSize
 	if bufferSize == 0 {
-		bufferSize = 30000
+		bufferSize = streaming.DefaultTradeBufferSize
 	}
 
 	client := &SDKClient{
@@ -792,7 +790,7 @@ func (c *SDKClient) tradeCallback(symbol string, partition int) binancews.Handle
 			// that says it started and one hot symbol cannot hide another.
 			if c.firstDropLog(trade.DropBufferOverflow, symbol, partition) {
 				logger.OrDiscard(c.log).Warn("trade buffer overflow; trade dropped (first for location)",
-					"symbol", symbol, "partition", partition, "cap", c.config.TradeBufferSize)
+					"symbol", symbol, "partition", partition, "cap", c.bufCap)
 			}
 			c.recordDrop(trade.DropBufferOverflow, symbol, partition)
 			return

@@ -30,12 +30,11 @@ stream:
   # Using 500 as default with max_connections_per_ip=3 for safety.
   max_symbols_per_instance: 500
   max_connections_per_ip: 3
-  # Per-symbol trade ring-buffer capacity. Realistic peak is ~200 trades/symbol
-  # per 200ms poll (BTC); 5000 = ~25x that headroom. Pre-alloc across 500 symbols
-  # is ~220MB (vs ~1.26GB at 30000), which cuts live-heap GC scan CPU — the root
-  # of the high-CPU-at-500-symbols symptom. Overflow is logged per-symbol, so a
-  # too-small value is safe and monitorable.
-  trade_buffer_size: 5000
+  # Per-symbol trade buffer capacity. The default covers a 2x burst above the
+  # steady-state peak (see docs/decisions/0043). Eager pre-allocation is bounded
+  # to 500 slots per symbol; the slice grows to capacity only for symbols that
+  # fill it. Overflow is counted and logged per symbol for alerting.
+  trade_buffer_size: 12000
 
 exchanges:
   # Binance Futures — discovery is capped at 50 assets; max_symbols is the

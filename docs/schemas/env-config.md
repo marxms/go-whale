@@ -67,7 +67,7 @@ top-level sections and no others.
 | --- | --- | --- | --- |
 | `max_symbols_per_instance` | int | `50` | symbols per connection |
 | `max_connections_per_ip` | int | `60` | connections per IP |
-| `trade_buffer_size` | int | `5000` | per-symbol trade ring capacity |
+| `trade_buffer_size` | int | `12000` | per-symbol trade buffer capacity (see `docs/decisions/0043`) |
 
 ### `exchanges[]`
 

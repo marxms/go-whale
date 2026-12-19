@@ -34,10 +34,6 @@ const (
 	BingXSpotWSEndpoint = "wss://open-api-ws.bingx.com/market"
 	BingXSwapWSEndpoint = "wss://open-api-swap.bingx.com/swap-market" //nolint:gosec // G101: public WebSocket endpoint, not a credential.
 
-	// DefaultTradeBufferSize is the per-symbol trade buffer used when the
-	// configured TradeBufferSize is zero.
-	DefaultTradeBufferSize = 5000
-
 	// InitialReconnectDelay sets the first reconnect wait; MaxReconnectDelay caps it,
 	// ReconnectBackoffRate multiplies it, and MaxReconnectAttempts zero means infinite
 	// retries.
@@ -62,6 +58,16 @@ const (
 	// BingXReadDeadline is extended on every successful read.
 	BingXReadDeadline = 5 * time.Minute
 )
+
+func initialTradeBufferCap(capacity int) int {
+	if capacity > streaming.TradeInitialPrealloc {
+		return streaming.TradeInitialPrealloc
+	}
+	if capacity < 0 {
+		return 0
+	}
+	return capacity
+}
 
 // BingXClient implements StreamingClient for the BingX exchange.
 //
@@ -168,7 +174,7 @@ func NewBingXClient(config ClientConfig, logs ...*slog.Logger) *BingXClient {
 
 	bufSize := config.TradeBufferSize
 	if bufSize == 0 {
-		bufSize = DefaultTradeBufferSize
+		bufSize = streaming.DefaultTradeBufferSize
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -347,7 +353,7 @@ func (c *BingXClient) Subscribe(ctx context.Context, symbol string) error {
 
 	// Mark as subscribed and initialize buffer
 	c.subscriptions[symbol] = true
-	c.tradeBuffers[symbol] = make([]trade.Trade, 0, c.tradeBufferSize)
+	c.tradeBuffers[symbol] = make([]trade.Trade, 0, initialTradeBufferCap(c.tradeBufferSize))
 	c.subsMu.Unlock()
 
 	// Send subscribe message
@@ -961,12 +967,12 @@ func (c *BingXClient) cleanupOnError(err error) {
 	// Destroying the map would cause trade loss if handleTradeMessage runs before
 	// buffers are recreated (BingX handles this via direct map access, but this is safer).
 	for symbol := range c.tradeBuffers {
-		c.tradeBuffers[symbol] = make([]trade.Trade, 0, c.tradeBufferSize)
+		c.tradeBuffers[symbol] = make([]trade.Trade, 0, initialTradeBufferCap(c.tradeBufferSize))
 	}
 	// Ensure subscriptions without buffers get buffers (defensive)
 	for symbol := range c.subscriptions {
 		if _, exists := c.tradeBuffers[symbol]; !exists {
-			c.tradeBuffers[symbol] = make([]trade.Trade, 0, c.tradeBufferSize)
+			c.tradeBuffers[symbol] = make([]trade.Trade, 0, initialTradeBufferCap(c.tradeBufferSize))
 		}
 	}
 	// IMPORTANT: We do NOT clear the subscriptions map
