@@ -64,6 +64,63 @@ type PipelineStats struct {
 	QuarantineRows int    `json:"quarantine_rows"`
 }
 
+const (
+	coldFenceRetryBase = 10 * time.Second
+	coldFenceRetryCap  = 120 * time.Second
+
+	coldDayPhaseComplete = "COMPLETE"
+	coldDayResultSuccess = "success"
+	coldDayResultFence   = "fence"
+)
+
+// fenceRetryDelay maps consecutive DAY fences to a bounded, jittered retry wait:
+// base, 2x, 4x, 6x, then maxDelay, with ±25% jitter, never exceeding maxDelay.
+func fenceRetryDelay(streak int, base, maxDelay time.Duration, seed int64) time.Duration {
+	if streak <= 0 {
+		return 0
+	}
+	if base <= 0 {
+		base = coldFenceRetryBase
+	}
+	if maxDelay <= 0 {
+		maxDelay = coldFenceRetryCap
+	}
+	if base > maxDelay {
+		base = maxDelay
+	}
+	var delay time.Duration
+	switch streak {
+	case 1:
+		delay = base
+	case 2:
+		delay = 2 * base
+	case 3:
+		delay = 4 * base
+	case 4:
+		delay = 6 * base
+	default:
+		delay = maxDelay
+	}
+	if delay > maxDelay {
+		delay = maxDelay
+	}
+	span := int64(delay / 4)
+	if span > 0 {
+		mod := seed % (2 * span)
+		if mod < 0 {
+			mod = -mod
+		}
+		delay = delay - time.Duration(span) + time.Duration(mod)
+		if delay < 0 {
+			delay = 0
+		}
+		if delay > maxDelay {
+			delay = maxDelay
+		}
+	}
+	return delay
+}
+
 // Pipeline accumulates closed candles and flushes them to QuestDB in batches.
 // Enqueue is non-blocking: if the buffer is full, candles are dropped (never block trade processing).
 type Pipeline struct {
@@ -96,6 +153,12 @@ type Pipeline struct {
 	// WAL target at the last protected no-op decision or confirmed DAY.
 	noopExpectedTarget int64
 	noopExpected       bool
+	// Cooldown after consecutive fences: only delays the next flushWorkerTurn attempt.
+	fenceStreak     int
+	fenceRetryAt    time.Time
+	fenceJitterSeed int64
+	fenceRetryBase  time.Duration
+	fenceRetryCap   time.Duration
 
 	flushed atomic.Int64
 	dropped atomic.Int64
@@ -207,7 +270,45 @@ func NewPipeline(store candle.ColdStore, bufferCap int, flushInterval time.Durat
 		changed:          make(chan struct{}),
 		admissionTimeout: 30 * time.Second,
 		admissionClock:   realAdmissionClock{},
+		fenceJitterSeed:  time.Now().UnixNano(),
+		fenceRetryBase:   coldFenceRetryBase,
+		fenceRetryCap:    coldFenceRetryCap,
 	}
+}
+
+func (p *Pipeline) nextFenceRetry(streak int) time.Duration {
+	return fenceRetryDelay(streak, p.fenceRetryBase, p.fenceRetryCap, p.fenceJitterSeed+int64(streak))
+}
+
+// recordFenceError increments the consecutive-fence streak and arms the retry cooldown.
+func (p *Pipeline) recordFenceError() {
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	p.fenceStreak++
+	p.fenceRetryAt = time.Now().Add(p.nextFenceRetry(p.fenceStreak))
+}
+
+// fenceCooldown reports whether the cooldown is active and when it ends.
+func (p *Pipeline) fenceCooldown(now time.Time) (active bool, retryAt time.Time) {
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	if p.fenceRetryAt.IsZero() {
+		return false, time.Time{}
+	}
+	return now.Before(p.fenceRetryAt), p.fenceRetryAt
+}
+
+func (p *Pipeline) resetFenceBackoff() {
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	p.fenceStreak = 0
+	p.fenceRetryAt = time.Time{}
+}
+
+func (p *Pipeline) fenceSnapshot() (streak int, retryAt time.Time) {
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	return p.fenceStreak, p.fenceRetryAt
 }
 
 // ColdID identifies the closed candle an Enqueue refused, so the caller can mark it and
@@ -454,12 +555,32 @@ func (p *Pipeline) flushLoop() {
 		// Do not consume more channel capacity while an unconfirmed DAY is fenced.
 		// In particular a timer resumes CAPTURE/APPLY, never replays an acknowledged DAY.
 		if len(p.pendingDays) > 0 {
-			if continueImmediately {
+			cooldown, retryAt := p.fenceCooldown(time.Now())
+			if continueImmediately && !cooldown {
 				select {
 				case <-p.ctx.Done():
 					return
 				default:
 				}
+				continueImmediately = p.flushWorkerTurn(nil)
+				continue
+			}
+			continueImmediately = false
+			if cooldown {
+				timer := time.NewTimer(time.Until(retryAt))
+				select {
+				case <-p.ctx.Done():
+					timer.Stop()
+					p.pendingDays = appendDayWrites(p.pendingDays, batch)
+					return
+				case <-timer.C:
+				}
+				timer.Stop()
+				continueImmediately = p.flushWorkerTurn(nil)
+				continue
+			}
+			if !retryAt.IsZero() {
+				// Cooldown elapsed while the loop was busy: retry now rather than wait a tick.
 				continueImmediately = p.flushWorkerTurn(nil)
 				continue
 			}
@@ -701,6 +822,8 @@ func (p *Pipeline) flushWorkerTurn(entries []candleEntry) bool {
 			if !p.hasPendingNoops() {
 				p.noopExpected = false
 			}
+			p.resetFenceBackoff()
+			p.metrics.incColdDayAttempt(coldDayPhaseComplete, coldDayResultSuccess)
 			p.publishPendingWithProgress("", true)
 			return true
 		}
@@ -721,8 +844,12 @@ func (p *Pipeline) flushWorkerTurn(entries []candleEntry) bool {
 		p.publishPending(phase)
 		p.recordColdDayFence(phase, err)
 		p.logColdDayFence(phase, day, err, time.Since(turnStarted))
+		p.recordFenceError()
+		p.metrics.incColdDayAttempt(phase, coldDayResultFence)
 		return false
 	}
+	p.resetFenceBackoff()
+	p.metrics.incColdDayAttempt(coldDayPhaseComplete, coldDayResultSuccess)
 	if plan.current() == nil {
 		p.flushed.Add(int64(len(day.entries) - noopRows))
 		if noopRows > 0 {
@@ -814,8 +941,10 @@ func (p *Pipeline) flushBatchesWithContext(ctx context.Context, entries []candle
 			p.publishPending(phase)
 			p.recordColdDayFence(phase, err)
 			p.logColdDayFence(phase, day, err, time.Since(attemptStarted))
+			p.metrics.incColdDayAttempt(phase, coldDayResultFence)
 			return
 		}
+		p.metrics.incColdDayAttempt(coldDayPhaseComplete, coldDayResultSuccess)
 		noopRows := countColdNoopRows(day)
 		p.flushed.Add(int64(len(day.entries) - noopRows))
 		if noopRows > 0 {

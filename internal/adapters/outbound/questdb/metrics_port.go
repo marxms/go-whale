@@ -14,6 +14,10 @@ type Metrics struct {
 	// ColdDayFenceTotal counts DAY writes fenced mid-apply, by phase and a closed reason
 	// (deadline_exceeded, canceled, other). It survives log rotation.
 	ColdDayFenceTotal func(phase, reason string)
+	// ColdDayAttemptTotal counts DAY resolution outcomes (apply or confirmed no-op)
+	// by phase and result (success, fence), exposing retry rate separately from the
+	// retained blocked gauge.
+	ColdDayAttemptTotal func(phase, result string)
 }
 
 func (m Metrics) incColdPipelineDropped(exchange, marketType string) {
@@ -58,5 +62,11 @@ func (m Metrics) addColdSeedNoopRows(n float64) {
 func (m Metrics) incColdDayFence(phase, reason string) {
 	if m.ColdDayFenceTotal != nil {
 		m.ColdDayFenceTotal(phase, reason)
+	}
+}
+
+func (m Metrics) incColdDayAttempt(phase, result string) {
+	if m.ColdDayAttemptTotal != nil {
+		m.ColdDayAttemptTotal(phase, result)
 	}
 }
