@@ -50,11 +50,11 @@ func TestPartitionIDsAreUniqueAcrossStartAndAddSymbols(t *testing.T) {
 		}
 		seen[p.client.ID] = struct{}{}
 	}
-	if len(seen) < 3 {
-		t.Fatalf("live partitions = %d, want at least 3 (Start split + AddSymbols)", len(seen))
+	if len(seen) != 2 {
+		t.Fatalf("live partitions = %d, want 2 (AddSymbols merged into the existing partition instead of growing the fleet)", len(seen))
 	}
-	if connections.Load() < int64(len(seen)) {
-		t.Fatalf("server saw %d connections, want at least %d", connections.Load(), len(seen))
+	if connections.Load() < 3 {
+		t.Fatalf("server saw %d connections, want at least 3 (Start 2 + one replacement)", connections.Load())
 	}
 }
 

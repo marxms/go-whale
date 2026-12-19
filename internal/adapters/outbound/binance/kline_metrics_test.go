@@ -77,14 +77,10 @@ func TestPartitionMetrics(t *testing.T) {
 		t.Fatalf("AddSymbols: %v", err)
 	}
 	if !waitFor(t, 2*time.Second, func() bool {
-		for _, p := range feed.PartitionStats() {
-			if p.Symbols == 1 && p.Restores == 1 {
-				return true
-			}
-		}
-		return false
+		stats := feed.PartitionStats()
+		return len(stats) == 1 && stats[0].Symbols == 2 && stats[0].Restores == 2
 	}) {
-		t.Fatalf("no partition recorded the restore: %+v", feed.PartitionStats())
+		t.Fatalf("AddSymbols did not merge into the existing partition with restore count: %+v", feed.PartitionStats())
 	}
 
 	if err := feed.Start([]string{"BTC/USDT"}); err != nil {

@@ -51,6 +51,8 @@ type KlineFeed struct {
 	exchange   string
 	marketType string
 	onCandle   func(symbol string, c candle.Candle)
+	// handoffStabilityGrace overrides klineHandoffStabilityGrace for tests (0 uses the constant).
+	handoffStabilityGrace time.Duration
 
 	// LIVENESS IS PER PARTITION, BECAUSE A FLEET-WIDE SIGNAL CANNOT SEE HALF THE FLEET DIE.
 	//
@@ -135,6 +137,13 @@ type klinePartition struct {
 	lastCloseAt atomic.Int64 // ms UTC of the newest CLOSED kline frame
 	reconnects  atomic.Int64
 	restores    atomic.Int64
+
+	// Make-before-break handoff state, serialized by publishMu: a suppressed partition
+	// buffers the latest snapshot per bucket in pending instead of delivering.
+	suppressed atomic.Bool
+	publishMu  sync.Mutex
+	pending    map[string]map[int64]candle.Candle
+	lastEvents map[string]int64
 	// redials counts partition-scoped redial attempts for this identity (kept across
 	// RestartPartition), clarifying /health's reconnects which counts fleet restarts.
 	redials atomic.Int64
@@ -792,15 +801,10 @@ func (f *KlineFeed) Start(symbols []string) error {
 
 // AddSymbols attaches handlers for symbols discovered after Start.
 //
-// Without it, periodic discovery creates a scope where ownership has silenced the tape for all
-// eight timeframes and the venue feed has never heard of the symbol — so it has NO producer at
-// all, permanently, until a restart. That is strictly worse than the two-writer topology this
-// design replaced.
-//
-// New symbols go onto their OWN connection rather than into an existing partition: the SDK's
-// combined-stream connection is established with its stream list at dial time, so growing one
-// means redialling it, and redialling a live partition to add one symbol would drop the frames of
-// every symbol already on it.
+// New symbols are packed into the smallest live partition of the same class with stream
+// and URL budget. The replacement is make-before-break: it buffers snapshots while the old
+// connection keeps delivering, then swaps atomically so existing symbols see no frame gap
+// or duplicate delivery. Other live partitions are never bounced.
 func (f *KlineFeed) AddSymbols(symbols []string) error {
 	f.opMu.Lock()
 	defer f.opMu.Unlock()
@@ -808,10 +812,8 @@ func (f *KlineFeed) AddSymbols(symbols []string) error {
 		return err
 	}
 	symbols = uniqueKlineSymbols(symbols)
-	// Attaching a symbol and silencing it are contradictory instructions, and the mute is the
-	// stale one: it was recorded when this symbol was deranked, and discovery has now decided it
-	// belongs again. Clearing it here rather than at the caller keeps the pair inseparable — the
-	// defect this fixes existed because Mute had a call site and Unmute had none.
+	// Unmute first: a stale mute from an earlier derank would drop every frame of a symbol
+	// discovery just re-added.
 	f.Unmute(symbols)
 	missing := make([]string, 0, len(symbols))
 	for _, symbol := range symbols {
@@ -825,21 +827,263 @@ func (f *KlineFeed) AddSymbols(symbols []string) error {
 			return fmt.Errorf("kline symbol %s needs feed restart", symbol)
 		}
 	}
-	parts, attached, err := f.dial(missing, 0)
-	if err != nil {
+	if len(missing) == 0 {
+		f.reportAttached(0, 0)
+		return nil
+	}
+
+	groups := [2][]string{}
+	for _, symbol := range missing {
+		idx := 0
+		if f.symbolIsRisky(symbol) {
+			idx = 1
+		}
+		groups[idx] = append(groups[idx], symbol)
+	}
+	opened := make([]*klinePartition, 0, 2)
+	attachedTotal := 0
+	appendOpened := func(parts []*klinePartition, attached int) {
+		opened = append(opened, parts...)
+		attachedTotal += attached
+	}
+	abort := func(err error) error {
+		closeKlinePartitions(opened)
 		f.terminal.Store(true)
 		f.reportAttached(0, 0)
 		return err
 	}
+	for idx, group := range groups {
+		if len(group) == 0 {
+			continue
+		}
+		risky := idx == 1
+		remaining := group
+		for len(remaining) > 0 {
+			target, take := f.chooseMergeTarget(remaining, risky)
+			if target == nil || take <= 0 {
+				parts, attached, err := f.openPartitions(remaining)
+				if err != nil {
+					return abort(err)
+				}
+				appendOpened(parts, attached)
+				break
+			}
+			subset := remaining[:take]
+			remaining = remaining[take:]
+			combined := append(f.activeMembers(target), subset...)
+			replacements, replAttached, err := f.dialMode(combined, 0, true)
+			if err == nil {
+				if len(replacements) == 1 && replAttached == len(combined) {
+					repl := replacements[0]
+					repl.restores.Store(int64(repl.symbols))
+					if f.replacePartition(target, repl) {
+						attachedTotal += len(subset)
+						continue
+					}
+					err = fmt.Errorf("replacement became unhealthy before handoff")
+				} else {
+					err = fmt.Errorf("replacement attached %d/%d symbols in %d partitions",
+						replAttached, len(combined), len(replacements))
+				}
+			}
+			if len(replacements) > 0 {
+				closeKlinePartitions(replacements)
+			}
+			logger.OrDiscard(f.log).Warn("kline feed: partition merge failed; falling back to a new partition",
+				"symbols", len(subset), "error", err)
+			parts, attached, err := f.openPartitions(subset)
+			if err != nil {
+				return abort(err)
+			}
+			appendOpened(parts, attached)
+		}
+	}
+	f.registerMembership(opened)
+	f.mu.Lock()
+	f.parts = append(f.parts, opened...)
+	f.mu.Unlock()
+	f.reportAttached(attachedTotal, len(missing))
+	return nil
+}
+
+// openPartitions dials symbols into new partitions and records the restored count.
+func (f *KlineFeed) openPartitions(symbols []string) ([]*klinePartition, int, error) {
+	parts, attached, err := f.dial(symbols, 0)
+	if err != nil {
+		return nil, 0, err
+	}
 	for _, part := range parts {
 		part.restores.Store(int64(part.symbols))
 	}
-	f.registerMembership(parts)
+	return parts, attached, nil
+}
+
+// chooseMergeTarget picks the smallest live same-class partition that can absorb at least a
+// prefix of the group within the stream and combined-URL budgets.
+func (f *KlineFeed) chooseMergeTarget(group []string, risky bool) (*klinePartition, int) {
 	f.mu.Lock()
-	f.parts = append(f.parts, parts...)
+	parts := append([]*klinePartition(nil), f.parts...)
 	f.mu.Unlock()
-	f.reportAttached(attached, len(missing))
-	return nil
+	var best *klinePartition
+	bestTake := 0
+	for _, p := range parts {
+		if p == nil || p.ctx == nil || p.ctx.Err() != nil || p.client == nil || !p.client.Healthy() {
+			continue
+		}
+		cls, uniform := f.partitionRiskyClass(p)
+		if !uniform || cls != risky {
+			continue
+		}
+		active := f.activeMembers(p)
+		if len(active) == 0 {
+			continue
+		}
+		take := f.maxFittingPrefix(active, group)
+		if take <= 0 {
+			continue
+		}
+		if best == nil || len(p.members) < len(best.members) {
+			best = p
+			bestTake = take
+		}
+	}
+	return best, bestTake
+}
+
+func (f *KlineFeed) maxFittingPrefix(active, group []string) int {
+	countCap := maxKlineStreamsPerConnection - len(active)
+	if countCap <= 0 {
+		return 0
+	}
+	take := len(group)
+	if take > countCap {
+		take = countCap
+	}
+	for ; take > 0; take-- {
+		combined := append(append([]string(nil), active...), group[:take]...)
+		if len(partitionKlineStreams(f.klineStreams(combined))) == 1 {
+			return take
+		}
+	}
+	return 0
+}
+
+func (f *KlineFeed) symbolIsRisky(symbol string) bool {
+	return isRiskyStream(strings.ToLower(strings.ReplaceAll(symbol, "/", "")) + "@kline_" + f.interval)
+}
+
+func (f *KlineFeed) partitionRiskyClass(p *klinePartition) (risky bool, uniform bool) {
+	if p == nil || len(p.members) == 0 {
+		return false, false
+	}
+	first := f.symbolIsRisky(p.members[0])
+	for _, symbol := range p.members[1:] {
+		if f.symbolIsRisky(symbol) != first {
+			return first, false
+		}
+	}
+	return first, true
+}
+
+func (f *KlineFeed) activeMembers(p *klinePartition) []string {
+	out := make([]string, 0, len(p.members))
+	for _, symbol := range p.members {
+		if !f.isMuted(symbol) {
+			out = append(out, symbol)
+		}
+	}
+	return out
+}
+
+func replacementUsable(p *klinePartition) bool {
+	if p == nil || p.ctx == nil || p.ctx.Err() != nil || p.faultedAt.Load() != 0 {
+		return false
+	}
+	return p.client == nil || p.client.Healthy()
+}
+
+// klineHandoffStabilityGrace lets the replacement prove it stays healthy before the old
+// connection is canceled.
+const klineHandoffStabilityGrace = 50 * time.Millisecond
+
+// replacePartition swaps old for the connected replacement under opMu. Holding both publish
+// locks serializes the swap with in-flight frames; pending snapshots newer than the old
+// stream's last delivery are flushed in venue-clock order before live replacement frames.
+func (f *KlineFeed) replacePartition(old, repl *klinePartition) bool {
+	if old == nil || repl == nil {
+		return false
+	}
+	if !replacementUsable(repl) {
+		return false
+	}
+	grace := f.handoffStabilityGrace
+	if grace <= 0 {
+		grace = klineHandoffStabilityGrace
+	}
+	if grace > 0 {
+		time.Sleep(grace)
+		if !replacementUsable(repl) {
+			return false
+		}
+	}
+	old.publishMu.Lock()
+	repl.publishMu.Lock()
+	if !replacementUsable(repl) {
+		repl.publishMu.Unlock()
+		old.publishMu.Unlock()
+		return false
+	}
+	if old.cancel != nil {
+		old.cancel()
+	}
+	oldDelivered := old.lastEvents
+	pending := repl.pending
+	repl.pending = nil
+	repl.suppressed.Store(false)
+
+	f.mu.Lock()
+	for i, p := range f.parts {
+		if p == old {
+			f.parts[i] = repl
+			break
+		}
+	}
+	for _, symbol := range old.members {
+		if f.membership[symbol] == old {
+			delete(f.membership, symbol)
+		}
+	}
+	for _, symbol := range repl.members {
+		f.membership[symbol] = repl
+	}
+	f.mu.Unlock()
+
+	type pendingFrame struct {
+		symbol string
+		candle candle.Candle
+	}
+	frames := make([]pendingFrame, 0, len(pending))
+	for symbol, byBucket := range pending {
+		for _, c := range byBucket {
+			if at, ok := oldDelivered[symbol]; ok && at >= c.KlineEventAt {
+				continue
+			}
+			frames = append(frames, pendingFrame{symbol: symbol, candle: c})
+		}
+	}
+	sort.Slice(frames, func(i, j int) bool {
+		if frames[i].candle.KlineEventAt != frames[j].candle.KlineEventAt {
+			return frames[i].candle.KlineEventAt < frames[j].candle.KlineEventAt
+		}
+		return frames[i].symbol < frames[j].symbol
+	})
+	for _, frame := range frames {
+		f.onCandle(frame.symbol, frame.candle)
+	}
+	repl.publishMu.Unlock()
+	old.publishMu.Unlock()
+	closeKlinePartitions([]*klinePartition{old})
+	return true
 }
 
 func uniqueKlineSymbols(symbols []string) []string {
@@ -873,6 +1117,12 @@ func (f *KlineFeed) registerMembership(parts []*klinePartition) {
 // silently fail to reach any symbol discovery had added. Sharing one receiver removes the class
 // rather than patching this instance of it.
 func (f *KlineFeed) dial(symbols []string, preferredID int) ([]*klinePartition, int, error) {
+	return f.dialMode(symbols, preferredID, false)
+}
+
+// dialMode dials with an optional suppressed delivery window for make-before-break
+// replacements: a suppressed partition buffers snapshots instead of calling onCandle.
+func (f *KlineFeed) dialMode(symbols []string, preferredID int, suppress bool) ([]*klinePartition, int, error) {
 	if len(symbols) == 0 {
 		return nil, 0, nil
 	}
@@ -917,6 +1167,7 @@ func (f *KlineFeed) dial(symbols []string, preferredID int) ([]*klinePartition, 
 		off += len(part)
 
 		conn := &klinePartition{client: ws, symbols: len(slice), ctx: ctx, cancel: cancel}
+		conn.suppressed.Store(suppress)
 		handlers := make(map[string]binancews.Handler, len(part))
 		for _, symbol := range part {
 			symbol := symbol
@@ -930,9 +1181,14 @@ func (f *KlineFeed) dial(symbols []string, preferredID int) ([]*klinePartition, 
 					f.metrics.incKlineRejected(f.exchange, f.marketType)
 					return
 				}
-				candle, ok := toVenueCandle(event)
+				venueCandle, ok := toVenueCandle(event)
 				if !ok {
 					f.metrics.incKlineRejected(f.exchange, f.marketType)
+					return
+				}
+				conn.publishMu.Lock()
+				if conn.ctx.Err() != nil || f.isMuted(symbol) {
+					conn.publishMu.Unlock()
 					return
 				}
 				f.metrics.incKlineFrame(f.exchange, f.marketType)
@@ -944,7 +1200,29 @@ func (f *KlineFeed) dial(symbols []string, preferredID int) ([]*klinePartition, 
 				if event.Kline.Closed != nil && *event.Kline.Closed {
 					conn.lastCloseAt.Store(nowMs)
 				}
-				f.onCandle(symbol, candle)
+				if conn.lastEvents == nil {
+					conn.lastEvents = make(map[string]int64)
+				}
+				if prev, ok := conn.lastEvents[symbol]; !ok || venueCandle.KlineEventAt > prev {
+					conn.lastEvents[symbol] = venueCandle.KlineEventAt
+				}
+				if conn.suppressed.Load() {
+					if conn.pending == nil {
+						conn.pending = make(map[string]map[int64]candle.Candle)
+					}
+					byBucket := conn.pending[symbol]
+					if byBucket == nil {
+						byBucket = make(map[int64]candle.Candle)
+						conn.pending[symbol] = byBucket
+					}
+					if prev, ok := byBucket[venueCandle.Timestamp]; !ok || venueCandle.KlineEventAt >= prev.KlineEventAt {
+						byBucket[venueCandle.Timestamp] = venueCandle
+					}
+					conn.publishMu.Unlock()
+					return
+				}
+				f.onCandle(symbol, venueCandle)
+				conn.publishMu.Unlock()
 			}
 		}
 		if err := connectMarketStream(ctx, f.ctx, ws, handlers); err != nil {
