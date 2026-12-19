@@ -27,3 +27,5 @@ were not renumbered. A missing number does not imply a missing decision.
 | [0040](0040-single-resident-depth.md) | One resident depth constant, enforced by a conformance test | Accepted |
 | [0041](0041-member-lane-fanout-cost.md) | Hub fan-out keeps the transport-free Member/Lane seam | Accepted |
 | [0042](0042-open-tick-benchmark-path.md) | OpenTickEndToEnd measures the real poll path since the fan-out change | Accepted |
+| [0043](0043-trade-buffer-default-and-prealloc.md) | Trade buffer default covers the burst contract; pre-allocation is bounded | Accepted |
+| [0044](0044-kline-partition-merge-handoff.md) | Kline partition merge uses a make-before-break handoff | Accepted |

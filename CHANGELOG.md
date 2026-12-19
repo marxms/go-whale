@@ -24,6 +24,13 @@ All notable changes to this project are documented here. The format follows
 - Partition-scoped kline reconnect/redial with per-partition stream budgets, a
   reconnect stability floor, edge circuit breaking, bounded redial, and `/health`
   rows for partitions, silent partitions, reconnect exhaustion and timeframe freshness.
+- `AddSymbols` merges newly discovered kline symbols into live same-class partitions
+  with a make-before-break handoff (ADR 0044), keeping the partition count bounded;
+  `/health.membership_census.muted_attached` and `kline_membership_muted_attached`
+  report muted symbols that still have an attached producer.
+- Cold completeness and recovery telemetry: `cold_seed_inflight_skipped_total` counts
+  buckets deferred because the symbol's seed is in flight, and
+  `cold_day_attempts_total` counts DAY resolution outcomes by phase and result.
 - Additive observability: gap targeted-validation reason/bucket counters and logs,
   kline handler/pong/restart/redial metrics, membership census gauges and
   `/health.membership_census`, cold health/fence/quarantine counters and
@@ -39,7 +46,19 @@ All notable changes to this project are documented here. The format follows
 - Cold flush ambiguity is resolved by WAL read-back proof: a sequenced and applied
   batch is confirmed without replay, while an unprovable DAY is quarantined.
 - Ingestion dispatch drains the fullest symbol first and bounds buffer
-  preallocation.
+  preallocation. The default trade buffer capacity is 12000 and is shared by config
+  and adapters with a bounded per-symbol pre-allocation (ADR 0043).
+- Kline symbols wait for the venue-session (TradFi) exemption at subscribe time:
+  partition-liveness staleness and post-reconnect resubscribe verification skip
+  venue-session symbols while keeping them assigned and redialed; deferred dynamic
+  subscribes stay in partition 0's membership.
+- Cold completeness treats the tail settle window as a deferral: the newest closed
+  bucket is not measured until 3 minutes after its close, gap buckets are ordered
+  active-first and newest-first, and `ScanGapBuckets` filters inactive-symbol tails
+  before expansion.
+- Boot seeds mark the fleet in flight so cold completeness skips those symbols and
+  starts after a short initial delay; targeted settles add deterministic spread and
+  readback re-reads, and closed-bucket repairs share one closed-read dedupe phase.
 - Go toolchain, Docker image and CI workflows updated to 1.26.12, fixing stdlib
   vulnerabilities reported by govulncheck (including GO-2026-7037).
 - Recovery scheduling prioritizes bounded targeted repairs, applies retry fairness
@@ -67,6 +86,17 @@ All notable changes to this project are documented here. The format follows
   instead of a series error, while genuine store errors remain errors.
 - Flush-error WAL verification uses its own bounded context after the turn context
   expires, avoiding false uncertain quarantines of sequenced commits.
+- QuestDB DAY fence retries back off with a jittered cooldown (10 s to 120 s) and
+  reset after an applied DAY; the flush loop resumes on the cooldown timer without
+  replaying an acknowledged DAY.
+- Cold completeness gauges reflect only repairable buckets: venue-confirmed-empty
+  spans and in-flight seeds are excluded, and gauges reset to zero when the exact
+  scan finds nothing instead of holding stale values.
+- Single-bucket continuity gaps repair only the closing timeframe, and targeted
+  repairs that hit a just-closed bucket settle with deterministic spread instead of
+  re-enqueueing a bulk batch across every timeframe.
+- Venue-session (TradFi) symbols no longer mark a quiet partition dead or get
+  revalidated onto partition 0 by resubscribe verification.
 - `questdb pipeline: DAY fenced` logs per-phase elapsed time and the last observed
   WAL writer/sequencer position without issuing I/O after the deadline.
 

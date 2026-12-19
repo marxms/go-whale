@@ -68,7 +68,8 @@ flushes (the batch is requeued) and same-bar replacements. `cold_pending_depth` 
 the CUMULATIVE count of cold refusals per exchange/market since process start — the
 bars are marked (`cold:pending:*`, 24 h TTL) and repaired; it is not a live depth.
 Additive diagnostics: `membership_census` compares subscriptions, attached kline
-partitions and muted symbols without changing the verdict; `cold_health` reports
+partitions, muted symbols and `muted_attached` (muted symbols that still have an
+attached producer) without changing the verdict; `cold_health` reports
 last commit/enqueue/fence ages plus pending, quarantined and blocked phase when a
 cold tier is wired; partition rows also carry `redials`, `last_close_age_ms`,
 `first_cause`, `handler_p99_bucket_ms` and `pong_rtt_p99_ms`. A frozen served
@@ -79,8 +80,13 @@ timeframe and reports a scope unhealthy when more than 20% of its **monitored**
 symbols are stale. Venue TradFi markets (Binance `underlyingType` other than
 `COIN`, e.g. tokenized equities and commodities) are excluded from that
 denominator: they follow their own trading hours, and a closed equity market is
-not a broken crypto feed. Their WebSocket connection health and gap recovery
-still apply, and `/api/subscriptions` lists them.
+not a broken crypto feed. The same venue-session symbols are exempt from the
+partition-liveness denominator and from post-reconnect resubscribe verification,
+while staying in the partition ledger so they remain assigned, redialed and
+gap-recovered; `/api/subscriptions` lists them. Cold completeness gauges count
+only repairable buckets: venue-confirmed-empty spans and symbols whose initial
+seed is still in flight are excluded (`cold_seed_inflight_skipped_total` counts
+the seed-time skips) and re-evaluated after the seed completes.
 
 ## Shutdown
 
