@@ -23,6 +23,7 @@ import (
 type entry struct {
 	lastSeenAtMs atomic.Int64 // wall-clock ms of the last ingested message
 	partitionID  atomic.Int32 // owning connection partition; -1 until assigned
+	quiet        atomic.Bool  // venue-session (TradFi) symbol: silence is not death
 }
 
 // Ledger is a concurrent symbol -> freshness map.
@@ -59,6 +60,20 @@ func (l *Ledger) Assign(symbol string, partitionID int) {
 		partitionID = math.MaxInt32
 	}
 	l.get(symbol).partitionID.Store(int32(partitionID))
+}
+
+// MarkQuiet marks a venue-session (TradFi) symbol: it stays in membership and redial,
+// but its silence is not evidence of a dead partition.
+func (l *Ledger) MarkQuiet(symbol string) {
+	l.get(symbol).quiet.Store(true)
+}
+
+// IsQuiet reports whether symbol was classified as a venue-session (TradFi) symbol.
+func (l *Ledger) IsQuiet(symbol string) bool {
+	if v, ok := l.entries.Load(symbol); ok {
+		return v.(*entry).quiet.Load()
+	}
+	return false
 }
 
 // SymbolsForPartition returns the symbols assigned to one partition, sorted so a redial is
@@ -112,6 +127,9 @@ func (l *Ledger) PartitionStaleness(nowMs, thresholdMs int64) map[int]PartitionS
 	stats := make(map[int]PartitionStat)
 	l.entries.Range(func(_, v any) bool {
 		e := v.(*entry)
+		if e.quiet.Load() {
+			return true // venue-session symbol: silence is not a dead partition
+		}
 		pid := int(e.partitionID.Load())
 		if pid < 0 {
 			return true // not yet assigned to a partition

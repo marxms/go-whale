@@ -18,17 +18,18 @@ func (f *censusFeed) MembershipSnapshot() binancesdk.MembershipSnapshot { return
 
 func TestMembershipCensusComparesSubscriptionsWithLiveAttachments(t *testing.T) {
 	feed := &censusFeed{snapshot: binancesdk.MembershipSnapshot{
-		Slots: 5,
+		Slots: 6,
 		LiveProducers: map[string]int{
-			"BTC/USDT":   1,
-			"ETH/USDT":   2,
-			"AAPL/USDT":  1,
-			"EXTRA/USDT": 1,
+			"BTC/USDT":    1,
+			"ETH/USDT":    2,
+			"AAPL/USDT":   1,
+			"EXTRA/USDT":  1,
+			"EXTRA2/USDT": 1,
 		},
 		Muted: []string{"EXTRA/USDT"},
 	}}
 	app := &App{klineFeed: feed, klineScope: "binance:future"}
-	app.recordNonCoinSymbols("binance", "future", map[string]market.MarketInfo{
+	app.recordNonCoinSymbols("binance", market.Future, map[string]market.MarketInfo{
 		"AAPL/USDT": {Symbol: strPtr("AAPL/USDT"), UnderlyingType: strPtr("EQUITY")},
 	})
 	subs := []string{
@@ -43,8 +44,8 @@ func TestMembershipCensusComparesSubscriptionsWithLiveAttachments(t *testing.T) 
 	if !ok {
 		t.Fatal("census unavailable although the feed exposes MembershipSnapshot")
 	}
-	if census.Scope != "binance:future" || census.Subscribed != 4 || census.Attached != 4 ||
-		census.Muted != 1 || census.Monitored != 3 || census.PartitionSlotSum != 5 {
+	if census.Scope != "binance:future" || census.Subscribed != 4 || census.Attached != 5 ||
+		census.Muted != 1 || census.MutedAttached != 1 || census.Monitored != 3 || census.PartitionSlotSum != 6 {
 		t.Fatalf("census counts = %+v", census)
 	}
 	if census.SymbolsWithoutProducer != 1 || census.SymbolsWithMultipleProducers != 1 ||
@@ -57,11 +58,14 @@ func TestMembershipCensusComparesSubscriptionsWithLiveAttachments(t *testing.T) 
 	}
 	for _, want := range []string{
 		"SOL/USDT:without_producer", "ETH/USDT:multiple_producers",
-		"EXTRA/USDT:attached_not_subscribed", "SOL/USDT:subscribed_not_attached",
+		"EXTRA2/USDT:attached_not_subscribed", "SOL/USDT:subscribed_not_attached",
 	} {
 		if !kinds[want] {
 			t.Errorf("anomaly %q missing from sample: %+v", want, census.Anomalies)
 		}
+	}
+	if kinds["EXTRA/USDT:attached_not_subscribed"] {
+		t.Errorf("muted EXTRA/USDT must be disclosed as muted_attached, not subscription drift: %+v", census.Anomalies)
 	}
 }
 

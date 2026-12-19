@@ -222,7 +222,7 @@ func (a *App) runPeriodicDiscovery(exCfg config.ExchangeConfig, interval time.Du
 						a.logger().Error("periodic discovery: failed to load markets", "exchange", exCfg.ID, "error", err)
 					} else {
 						a.recordListingFloors(exCfg.ID, string(marketType), newSymbols, mkts)
-						a.recordNonCoinSymbols(exCfg.ID, marketType.String(), mkts)
+						a.recordNonCoinSymbols(exCfg.ID, marketType, mkts)
 						adapter := market.NewAdapter(exchangeID)
 						marketTypeFilter, err := adapter.ToExchange(marketType)
 						if err != nil {

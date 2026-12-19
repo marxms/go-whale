@@ -225,6 +225,7 @@ type MembershipCensus struct {
 	Subscribed                   int                 `json:"subscribed"`
 	Attached                     int                 `json:"attached"`
 	Muted                        int                 `json:"muted"`
+	MutedAttached                int                 `json:"muted_attached"`
 	Monitored                    int                 `json:"monitored"`
 	PartitionSlotSum             int                 `json:"partition_slot_sum"`
 	SymbolsWithoutProducer       int                 `json:"symbols_without_producer"`

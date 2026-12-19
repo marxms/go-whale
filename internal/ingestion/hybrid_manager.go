@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,6 +48,10 @@ type HybridManager struct {
 	handler       TradeHandler
 	metrics       Metrics
 	limitsByRoute map[string]StreamLimits
+	// quietByRoute holds venue-session (TradFi) symbols per route: recorded when the
+	// venue markets are classified and applied to clients as they subscribe, because the
+	// shared client may not exist yet at classification time.
+	quietByRoute map[string]map[string]struct{}
 
 	clients map[string]*HybridClientState // key: exchange:marketType:symbol
 	mu      sync.RWMutex
@@ -124,6 +129,7 @@ func NewHybridManager(handler TradeHandler, numWorkers int, factories map[string
 
 	return &HybridManager{
 		limitsByRoute:   make(map[string]StreamLimits),
+		quietByRoute:    make(map[string]map[string]struct{}),
 		handler:         handler,
 		clients:         make(map[string]*HybridClientState),
 		ctx:             ctx,
@@ -147,6 +153,52 @@ func (m *HybridManager) SetStreamLimits(exchangeID string, marketType market.Mar
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.limitsByRoute[routeKey(exchangeID, marketType)] = limits
+}
+
+// QuietSymbolMarker is the optional capability of a streaming client whose partition
+// liveness watchdog exempts venue-session (TradFi) symbols from trade-silence staleness.
+type QuietSymbolMarker interface {
+	MarkQuietSymbol(symbol string)
+}
+
+func quietKey(symbol string) string {
+	return strings.ToUpper(market.NormalizeSymbol(symbol))
+}
+
+// MarkQuietSymbols records venue-session (TradFi) symbols for a route; markQuietIfNeeded
+// applies them to the client when the symbol subscribes.
+func (m *HybridManager) MarkQuietSymbols(exchangeID string, marketType market.MarketType, symbols []string) {
+	if len(symbols) == 0 {
+		return
+	}
+	key := routeKey(exchangeID, marketType)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	set := m.quietByRoute[key]
+	if set == nil {
+		set = make(map[string]struct{}, len(symbols))
+		m.quietByRoute[key] = set
+	}
+	for _, symbol := range symbols {
+		if canonical := quietKey(symbol); canonical != "" {
+			set[canonical] = struct{}{}
+		}
+	}
+}
+
+// markQuietIfNeeded applies the recorded TradFi classification to a client for one symbol.
+func (m *HybridManager) markQuietIfNeeded(client Source, exchangeID string, marketType market.MarketType, symbol string) {
+	marker, ok := client.(QuietSymbolMarker)
+	if !ok {
+		return
+	}
+	canonical := quietKey(symbol)
+	m.mu.RLock()
+	_, quiet := m.quietByRoute[routeKey(exchangeID, marketType)][canonical]
+	m.mu.RUnlock()
+	if quiet {
+		marker.MarkQuietSymbol(canonical)
+	}
 }
 
 func (m *HybridManager) getLimitsForRoute(exchangeID string, marketType market.MarketType) StreamLimits {
@@ -245,6 +297,7 @@ func (m *HybridManager) Subscribe(ctx context.Context, symbol, exchangeID string
 		// destroy every other subscription on that exchange.
 		return fmt.Errorf("failed to subscribe: %w", err)
 	}
+	m.markQuietIfNeeded(client, exchangeID, marketType, symbol)
 
 	// Double-check after network operations to avoid duplicate entries when concurrent subscribe happens.
 	m.mu.Lock()

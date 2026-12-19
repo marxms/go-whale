@@ -11,8 +11,11 @@ import (
 	"github.com/marxms/go-whale/internal/candle"
 	"github.com/marxms/go-whale/internal/candle/engine"
 	"github.com/marxms/go-whale/internal/health"
+	"github.com/marxms/go-whale/internal/ingestion"
+	"github.com/marxms/go-whale/internal/ingestion/streaming"
 	"github.com/marxms/go-whale/internal/market"
 	"github.com/marxms/go-whale/internal/platform/config"
+	"github.com/marxms/go-whale/internal/trade"
 )
 
 type fixedTimestampProvider map[string]int64
@@ -36,7 +39,7 @@ func livenessApp() *App {
 func TestSampleFleetLivenessExcludesNonCoinMarkets(t *testing.T) {
 	now := time.Date(2026, 11, 7, 12, 0, 0, 0, time.UTC)
 	app := livenessApp()
-	app.recordNonCoinSymbols("binance", "future", map[string]market.MarketInfo{
+	app.recordNonCoinSymbols("binance", market.Future, map[string]market.MarketInfo{
 		"AAPL/USDT:USDT": {
 			Symbol:         livenessStrptr("AAPL/USDT:USDT"),
 			UnderlyingType: livenessStrptr("EQUITY"),
@@ -58,6 +61,42 @@ func TestSampleFleetLivenessExcludesNonCoinMarkets(t *testing.T) {
 
 	if failing, _ := app.sampleFleetLivenessFromConfig(context.Background(), provider, subs, now); len(failing) != 0 {
 		t.Fatalf("failing scopes = %v, want none: the stale TradFi symbol must leave the denominator", failing)
+	}
+}
+
+type appQuietClient struct {
+	marked []string
+}
+
+func (c *appQuietClient) Subscribe(context.Context, string) error { return nil }
+func (c *appQuietClient) Unsubscribe(string) error                { return nil }
+func (c *appQuietClient) GetTrades(context.Context, string) ([]trade.Trade, error) {
+	return nil, nil
+}
+func (c *appQuietClient) HealthCheck() bool          { return true }
+func (c *appQuietClient) Type() streaming.ClientType { return streaming.ClientTypeNative }
+func (c *appQuietClient) Close() error               { return nil }
+func (c *appQuietClient) MarkQuietSymbol(s string)   { c.marked = append(c.marked, s) }
+
+// recordNonCoinSymbols must also tell the manager which symbols are venue-session
+// (TradFi), so the SDK partition watchdog can exempt them from trade-silence staleness.
+func TestRecordNonCoinSymbolsMarksQuietSymbolsOnManager(t *testing.T) {
+	app := livenessApp()
+	client := &appQuietClient{}
+	app.manager = ingestion.NewHybridManager(nil, 1, map[string]streaming.ClientFactory{
+		"binance": func(streaming.ClientConfig) (streaming.StreamingClient, error) { return client, nil },
+	})
+	app.recordNonCoinSymbols("binance", market.Future, map[string]market.MarketInfo{
+		"AAPL/USDT:USDT": {Symbol: livenessStrptr("AAPL/USDT:USDT"), UnderlyingType: livenessStrptr("EQUITY")},
+		"BTC/USDT:USDT":  {Symbol: livenessStrptr("BTC/USDT:USDT"), UnderlyingType: livenessStrptr("COIN")},
+	})
+	for _, symbol := range []string{"AAPL/USDT", "BTC/USDT"} {
+		if err := app.manager.Subscribe(context.Background(), symbol, "binance", market.Future); err != nil {
+			t.Fatalf("subscribe %s: %v", symbol, err)
+		}
+	}
+	if len(client.marked) != 1 || client.marked[0] != "AAPL/USDT" {
+		t.Fatalf("marked = %v, want only AAPL/USDT (coin symbol must stay judged)", client.marked)
 	}
 }
 

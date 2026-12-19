@@ -117,6 +117,12 @@ func (a *App) membershipCensus(subs []string) (health.MembershipCensus, bool) {
 		}
 	}
 	for symbol := range attached {
+		if _, isMuted := muted[symbol]; isMuted {
+			// A muted handler is intentionally retained on a live partition until a later
+			// replacement removes it; it is disclosed separately, not subscription drift.
+			census.MutedAttached++
+			continue
+		}
 		if _, ok := subscribed[symbol]; !ok {
 			census.AttachedNotSubscribed++
 			anomalies = append(anomalies, health.MembershipAnomaly{Symbol: symbol, Kind: "attached_not_subscribed"})
@@ -170,6 +176,7 @@ func (a *App) publishMembershipCensus(subs []string) {
 		"subscribed", census.Subscribed,
 		"attached", census.Attached,
 		"muted", census.Muted,
+		"muted_attached", census.MutedAttached,
 		"monitored", census.Monitored,
 		"partition_slot_sum", census.PartitionSlotSum,
 		"symbols_without_producer", census.SymbolsWithoutProducer,
@@ -186,8 +193,8 @@ func (a *App) publishMembershipCensus(subs []string) {
 }
 
 func membershipCensusSignature(c health.MembershipCensus) string {
-	return fmt.Sprintf("%s|%d|%d|%d|%d|%d|%d|%d|%d|%d|%v",
-		c.Scope, c.Subscribed, c.Attached, c.Muted, c.Monitored, c.PartitionSlotSum,
+	return fmt.Sprintf("%s|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%v",
+		c.Scope, c.Subscribed, c.Attached, c.Muted, c.MutedAttached, c.Monitored, c.PartitionSlotSum,
 		c.SymbolsWithoutProducer, c.SymbolsWithMultipleProducers,
 		c.AttachedNotSubscribed, c.SubscribedNotAttached, c.Anomalies)
 }

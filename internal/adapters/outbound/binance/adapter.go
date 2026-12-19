@@ -54,6 +54,8 @@ type SDKClient struct {
 	// on the client so tests can flip them without mutating process-wide state.
 	combinedURLConnectEnabled bool
 	livenessLedgerEnabled     bool
+	// verifyWindow overrides resubscribeVerifyWindow for tests (0 uses the constant).
+	verifyWindow time.Duration
 	// netdiag correlates a disconnect with drops on other venues; the composition root
 	// injects the process-wide instance.
 	netdiag *netdiag.Correlator
@@ -490,12 +492,22 @@ func (c *SDKClient) scheduleResubscribeVerification(connCtx context.Context, sym
 	c.connWg.Add(1)
 	go func() {
 		defer c.connWg.Done()
-		t := time.NewTimer(resubscribeVerifyWindow)
+		window := c.verifyWindow
+		if window <= 0 {
+			window = resubscribeVerifyWindow
+		}
+		t := time.NewTimer(window)
 		defer t.Stop()
 		select {
 		case <-connCtx.Done():
 			return
 		case <-t.C:
+		}
+		// Quiet (venue-session) symbols cannot deliver outside their session; verifying
+		// them would count them unverified and revalidate them onto partition 0 for nothing.
+		symbols = c.nonQuietSymbols(symbols)
+		if len(symbols) == 0 {
+			return
 		}
 		verified, unverified := countVerifiedResubscribe(c.ledger, symbols, resubAtMs)
 		if unverified > 0 {
@@ -503,7 +515,7 @@ func (c *SDKClient) scheduleResubscribeVerification(connCtx context.Context, sym
 			logger.OrDiscard(c.log).Warn("binance sdk: resubscribe verification",
 				"verified", verified,
 				"symbols", len(symbols),
-				"window", resubscribeVerifyWindow,
+				"window", window,
 				"unverified", unverified)
 			// REVALIDATE THE SILENT REMAINDER. Surfacing the count was not enough: the
 			// attached-but-silent streams stayed silent forever, and their symbols' cold
@@ -692,6 +704,9 @@ func (c *SDKClient) Subscribe(ctx context.Context, symbol string) error {
 	// instead of a broken-pipe storm.
 	if c.livenessLedgerEnabled && !c.partitionLikelyLive(0) {
 		c.metrics.incDynamicSubscribeDeferred(venueBinance, marketTypeFuture)
+		// Keep the deferred symbol in partition 0's membership so the next partition-
+		// scoped redial includes it.
+		c.ledger.Assign(symbol, 0)
 		logger.OrDiscard(c.log).Warn("binance sdk: deferring dynamic subscribe; partition 0 not live",
 			"symbol", symbol, "partition", 0)
 		return nil
@@ -1420,6 +1435,32 @@ func (c *SDKClient) GetHealthState() HealthState {
 	default:
 		return HealthDisconnected
 	}
+}
+
+func ledgerSymbolKey(symbol string) string {
+	return strings.ToUpper(market.NormalizeSymbol(symbol))
+}
+
+// MarkQuietSymbol exempts a venue-session (TradFi) symbol from the partition liveness
+// denominator; it stays assigned, is redialed and is gap-recovered like any other.
+func (c *SDKClient) MarkQuietSymbol(symbol string) {
+	if c.livenessLedgerEnabled {
+		c.ledger.MarkQuiet(ledgerSymbolKey(symbol))
+	}
+}
+
+// nonQuietSymbols drops venue-session symbols from the resubscribe-verification set.
+func (c *SDKClient) nonQuietSymbols(symbols []string) []string {
+	if c.ledger == nil {
+		return symbols
+	}
+	out := make([]string, 0, len(symbols))
+	for _, symbol := range symbols {
+		if !c.ledger.IsQuiet(ledgerSymbolKey(symbol)) {
+			out = append(out, symbol)
+		}
+	}
+	return out
 }
 
 // ConnectionStats returns current connection and buffer metrics.

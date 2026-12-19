@@ -60,6 +60,7 @@ func (m *HybridManager) SubscribeAll(_ context.Context, symbols []string, exchan
 
 	registered := 0
 	for _, symbol := range symbols {
+		m.markQuietIfNeeded(client, exchangeID, marketType, symbol)
 		if m.registerSubscribed(client, symbol, exchangeID, marketType) {
 			registered++
 		}

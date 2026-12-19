@@ -328,7 +328,8 @@ func (a *App) feedProducerReports(now time.Time, freshness []health.CandleFreshn
 // recordNonCoinSymbols stores the venue markets whose underlying is not a coin. TradFi
 // follows the venue's own trading hours, so a closed equity market must not make the whole
 // crypto fleet read unhealthy. The connection health and gap recovery still cover them.
-func (a *App) recordNonCoinSymbols(exchangeID, marketType string, markets map[string]market.MarketInfo) {
+func (a *App) recordNonCoinSymbols(exchangeID string, marketType market.MarketType, markets map[string]market.MarketInfo) {
+	quiet := make([]string, 0, len(markets))
 	for _, info := range markets {
 		if info.UnderlyingType == nil || *info.UnderlyingType == "COIN" {
 			continue
@@ -340,7 +341,13 @@ func (a *App) recordNonCoinSymbols(exchangeID, marketType string, markets map[st
 		if symbol == "" {
 			continue
 		}
-		a.nonCoinSymbols.Store(exchangeID+":"+marketType+":"+symbol, struct{}{})
+		a.nonCoinSymbols.Store(exchangeID+":"+marketType.String()+":"+symbol, struct{}{})
+		quiet = append(quiet, symbol)
+	}
+	// Same classification for the trade liveness ledger: a closed equity session must not
+	// make the partition watchdog reconnect.
+	if a.manager != nil && len(quiet) > 0 {
+		a.manager.MarkQuietSymbols(exchangeID, marketType, quiet)
 	}
 }
 

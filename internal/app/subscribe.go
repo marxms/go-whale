@@ -191,7 +191,7 @@ func (a *App) autoSubscribe(ctx context.Context) {
 				return
 			}
 			a.recordListingFloors(exCfg.ID, string(marketType), symbols, mkts)
-			a.recordNonCoinSymbols(exCfg.ID, marketType.String(), mkts)
+			a.recordNonCoinSymbols(exCfg.ID, marketType, mkts)
 
 			adapter := market.NewAdapter(exchangeID)
 			marketTypeFilter, err := adapter.ToExchange(marketType)
