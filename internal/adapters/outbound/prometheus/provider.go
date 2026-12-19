@@ -427,6 +427,7 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 	membershipSubscribed := membershipGauge("kline_membership_subscribed", "Subscribed symbols for the kline feed scope.")
 	membershipAttached := membershipGauge("kline_membership_attached", "Symbols attached to a live kline partition handler (including muted).")
 	membershipMuted := membershipGauge("kline_membership_muted", "Symbols in the kline feed's muted set.")
+	membershipMutedAttached := membershipGauge("kline_membership_muted_attached", "Muted symbols whose handler is still physically attached to a live kline partition (disclosed, not subscription drift).")
 	membershipMonitored := membershipGauge("kline_membership_monitored", "Subscribed symbols excluding TradFi/non-coin markets (health liveness denominator).")
 	membershipSlotSum := membershipGauge("kline_membership_partition_slot_sum", "Sum of symbol slots across the kline feed's partitions, matching /health.partitions.")
 	membershipWithoutProducer := membershipGauge("kline_membership_symbols_without_producer", "Subscribed non-muted symbols with zero live kline producers.")
@@ -438,6 +439,7 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		membershipSubscribed.WithLabelValues(ex, mt).Set(float64(c.Subscribed))
 		membershipAttached.WithLabelValues(ex, mt).Set(float64(c.Attached))
 		membershipMuted.WithLabelValues(ex, mt).Set(float64(c.Muted))
+		membershipMutedAttached.WithLabelValues(ex, mt).Set(float64(c.MutedAttached))
 		membershipMonitored.WithLabelValues(ex, mt).Set(float64(c.Monitored))
 		membershipSlotSum.WithLabelValues(ex, mt).Set(float64(c.PartitionSlotSum))
 		membershipWithoutProducer.WithLabelValues(ex, mt).Set(float64(c.SymbolsWithoutProducer))
@@ -521,6 +523,10 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		Name: "cold_day_fence_total",
 		Help: "DAY writes fenced mid-apply, by pipeline phase and closed reason (deadline_exceeded, canceled, other). Survives log rotation.",
 	}, []string{"phase", labelReason})
+	coldDayAttempts := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "cold_day_attempts_total",
+		Help: "DAY resolution outcomes (apply or confirmed no-op) by phase and result (success, fence). Shows retry rate separately from the retained blocked gauge.",
+	}, []string{"phase", "result"})
 	p.questdb = questdb.Metrics{
 		DerivativesColdDegraded:     func(outcome string, n float64) { derivativesColdDegraded.WithLabelValues(outcome).Add(n) },
 		ColdPipelineBlocked:         func(v float64) { coldPipelineBlocked.Set(v) },
@@ -530,6 +536,7 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		ColdSeedNoopRows:            func(n float64) { coldSeedNoopRows.Add(n) },
 		ColdPipelineDropped:         func(ex, mt string) { coldPipelineDropped.WithLabelValues(ex, mt).Inc() },
 		ColdDayFenceTotal:           func(phase, reason string) { coldDayFence.WithLabelValues(phase, reason).Inc() },
+		ColdDayAttemptTotal:         func(phase, result string) { coldDayAttempts.WithLabelValues(phase, result).Inc() },
 	}
 
 	// Redis derivatives.
@@ -565,7 +572,7 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 	}, []string{labelExchange, labelMarketType, labelTimeframe})
 	coldMissingBuckets := prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "cold_missing_buckets",
-		Help: "Missing closed-candle buckets in the cold tier (QuestDB) BETWEEN each symbol's first and last timestamp in the lookback window, summed across symbols with data, per exchange/market_type/timeframe. >0 = a permanent historical hole. Says NOTHING about symbols with no rows at all — see cold_symbols_absent.",
+		Help: "Repairable missing closed-candle buckets in the cold tier (QuestDB) BETWEEN each symbol's first and last timestamp in the lookback window, summed across symbols with data, per exchange/market_type/timeframe. >0 = a permanent historical hole. Counts only repairable buckets: venue-confirmed-empty spans and in-flight seeds are excluded. Says NOTHING about symbols with no rows at all — see cold_symbols_absent.",
 	}, []string{labelExchange, labelMarketType, labelTimeframe})
 	coldSymbolsWithGaps := prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "cold_symbols_with_gaps",
@@ -577,7 +584,11 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 	}, []string{labelExchange, labelMarketType, labelTimeframe})
 	coldSymbolsAbsent := prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "cold_symbols_absent",
-		Help: "Active symbols with NO cold rows at all in the lookback window, per exchange/market_type/timeframe. Invisible to cold_missing_buckets (which only measures holes between a symbol's own first and last row); a value approaching cold_symbols_expected means the cold tier stopped accepting writes.",
+		Help: "Active symbols with NO cold rows at all in the lookback window, per exchange/market_type/timeframe. Invisible to cold_missing_buckets (which only measures holes between a symbol's own first and last row); a value approaching cold_symbols_expected means the cold tier stopped accepting writes. Symbols whose initial seed is still in flight are excluded from the denominator.",
+	}, []string{labelExchange, labelMarketType, labelTimeframe})
+	coldSeedInflightSkipped := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "cold_seed_inflight_skipped_total",
+		Help: "Gap buckets skipped because the symbol's initial seed was still in flight; the next scan after seed completion retries real gaps.",
 	}, []string{labelExchange, labelMarketType, labelTimeframe})
 	durableRows := prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: namespaceGowhale, Subsystem: subsystemDerivatives,
@@ -659,11 +670,14 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		OpenBucketMarkedIncompleteTotal: func(ex, mt, tf string, n float64) {
 			openBucketMarkedIncomplete.WithLabelValues(ex, mt, tf).Add(n)
 		},
-		GapMarkClearedTotal:       func(source string) { gapMarkCleared.WithLabelValues(source).Inc() },
-		ColdMissingBuckets:        func(ex, mt, tf string, v float64) { coldMissingBuckets.WithLabelValues(ex, mt, tf).Set(v) },
-		ColdSymbolsWithGaps:       func(ex, mt, tf string, v float64) { coldSymbolsWithGaps.WithLabelValues(ex, mt, tf).Set(v) },
-		ColdSymbolsExpected:       func(ex, mt, tf string, v float64) { coldSymbolsExpected.WithLabelValues(ex, mt, tf).Set(v) },
-		ColdSymbolsAbsent:         func(ex, mt, tf string, v float64) { coldSymbolsAbsent.WithLabelValues(ex, mt, tf).Set(v) },
+		GapMarkClearedTotal: func(source string) { gapMarkCleared.WithLabelValues(source).Inc() },
+		ColdMissingBuckets:  func(ex, mt, tf string, v float64) { coldMissingBuckets.WithLabelValues(ex, mt, tf).Set(v) },
+		ColdSymbolsWithGaps: func(ex, mt, tf string, v float64) { coldSymbolsWithGaps.WithLabelValues(ex, mt, tf).Set(v) },
+		ColdSymbolsExpected: func(ex, mt, tf string, v float64) { coldSymbolsExpected.WithLabelValues(ex, mt, tf).Set(v) },
+		ColdSymbolsAbsent:   func(ex, mt, tf string, v float64) { coldSymbolsAbsent.WithLabelValues(ex, mt, tf).Set(v) },
+		ColdSeedInflightSkippedTotal: func(ex, mt, tf string, n float64) {
+			coldSeedInflightSkipped.WithLabelValues(ex, mt, tf).Add(n)
+		},
 		DurableRows:               func(tf string, v float64) { durableRows.WithLabelValues(tf).Set(v) },
 		DurableMissingBuckets:     func(tf string, v float64) { durableMissingBuckets.WithLabelValues(tf).Set(v) },
 		DurableColumnCovered:      func(tf, column string, v float64) { durableColumnCovered.WithLabelValues(tf, column).Set(v) },
@@ -1026,18 +1040,18 @@ func New(reg prometheus.Registerer) (*Provider, error) {
 		// ── Coverage ──────────────────────────────────────────────────────
 		symbolsConfigured, symbolsEffective,
 		// ── Membership census ────────────────────────────────────────────
-		membershipSubscribed, membershipAttached, membershipMuted, membershipMonitored,
+		membershipSubscribed, membershipAttached, membershipMuted, membershipMutedAttached, membershipMonitored,
 		membershipSlotSum, membershipWithoutProducer, membershipMultipleProducers,
 		membershipAttachedNotSubscribed, membershipSubscribedNotAttached,
 		// ── Derivatives adapters ──────────────────────────────────────────
 		lsrShareSumViolation, capabilityAbsent, derivativesColdDegraded, coldPipelineBlocked,
 		coldPipelinePendingRows, coldPipelineQuarantinedDays, coldPipelineQuarantinedRows,
-		coldSeedNoopRows, coldFlushAge, coldPipelineDropped, coldDayFence,
+		coldSeedNoopRows, coldFlushAge, coldPipelineDropped, coldDayFence, coldDayAttempts,
 		coldPendingDepth, coldDurableFalse, seriesNonFinite,
 		hotWriterDepth, hotWriterOldestPending, hotWriterDropped, hotWriterFailed, hotWriterCoalesced,
 		// ── Candle engine ─────────────────────────────────────────────────
 		warmSeed, deltaInsideHorizon, appliedDeltaVolume, coldMissingBuckets,
-		coldSymbolsWithGaps, coldSymbolsExpected, coldSymbolsAbsent, durableRows,
+		coldSymbolsWithGaps, coldSymbolsExpected, coldSymbolsAbsent, coldSeedInflightSkipped, durableRows,
 		durableMissingBuckets, durableColumnCovered, durableTimeframeCovered,
 		durableIncoherentFunding, durableDimensionsMeasured, foldSeedRevisions,
 		lateUpdate, seedMerge, seedRepairEvicted, seedRepairOutsideRetention,

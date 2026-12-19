@@ -149,7 +149,7 @@ func TestNew_DefinesTheWholeMetricInventory(t *testing.T) {
 		"kline_handler_duration_seconds", "kline_pong_rtt_seconds", "kline_pong_processing_delay_seconds",
 		"kline_ping_outstanding", "kline_partition_restart_total", "kline_partition_redial_failure_total",
 		"kline_membership_subscribed", "kline_membership_attached", "kline_membership_muted",
-		"kline_membership_monitored", "kline_membership_partition_slot_sum",
+		"kline_membership_muted_attached", "kline_membership_monitored", "kline_membership_partition_slot_sum",
 		"kline_membership_symbols_without_producer", "kline_membership_symbols_with_multiple_producers",
 		"kline_membership_attached_not_subscribed", "kline_membership_subscribed_not_attached",
 		// realtime
@@ -160,11 +160,12 @@ func TestNew_DefinesTheWholeMetricInventory(t *testing.T) {
 		"gowhale_derivatives_long_short_share_sum_violation_total",
 		"gowhale_derivatives_cold_degraded_rows_total",
 		"cold_pipeline_blocked", "cold_pipeline_pending_rows", "cold_seed_noop_rows_total",
-		"cold_last_flush_age_seconds", "cold_day_fence_total",
+		"cold_last_flush_age_seconds", "cold_day_fence_total", "cold_day_attempts_total",
 		"gowhale_derivatives_series_non_finite_discarded_total",
 		// candle engine
 		"candle_warm_seed_total", "candle_delta_inside_horizon_total", "engine_applied_delta_volume_total",
 		"cold_missing_buckets", "cold_symbols_with_gaps", "cold_symbols_expected", "cold_symbols_absent",
+		"cold_seed_inflight_skipped_total",
 		"gowhale_derivatives_durable_rows", "gowhale_derivatives_durable_missing_buckets",
 		"gowhale_derivatives_durable_column_covered", "gowhale_derivatives_durable_timeframe_covered",
 		"gowhale_derivatives_durable_incoherent_funding_rows", "gowhale_derivatives_durable_dimensions_measured",
@@ -218,8 +219,8 @@ func TestNew_DefinesTheWholeMetricInventory(t *testing.T) {
 			t.Errorf("%s is missing from the exposition — the metric was renamed, dropped or never registered", name)
 		}
 	}
-	if len(expected) != 122 {
-		t.Fatalf("inventory has %d names, want the 122 baseline definitions plus telemetry additions", len(expected))
+	if len(expected) != 125 {
+		t.Fatalf("inventory has %d names, want the 125 baseline definitions plus telemetry additions", len(expected))
 	}
 	// The histogram bucket boundaries are part of the wire contract.
 	assertBuckets(t, reg, "gowhale_coinalyze_cycle_duration_seconds", []float64{30, 60, 120, 240, 480, 960, 1920, 3840, 7680, 15360})
