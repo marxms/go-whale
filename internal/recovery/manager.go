@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -44,15 +45,22 @@ const (
 	// avoid a same-instant burst.
 	// TargetedSettleDelay is the wait before fetching a bucket that has just closed, so the
 	// exchange's kline has settled before we adopt it as authoritative.
-	TargetedSettleDelay  = 15 * time.Second
-	DefaultMaxDelay      = 5 * time.Second
-	DefaultDelayFraction = 0.8
-	DefaultPromoteBatch  = 128
-	RetryInitialDelay    = 5 * time.Second
-	RetryMaxDelay        = 5 * time.Minute
-	RetryBackoffFactor   = 2.0
-	RetryMaxAttempts     = 12
-	RetryAlertThreshold  = 10 * time.Minute
+	TargetedSettleDelay = 15 * time.Second
+	// targetedSettleSpread bounds deterministic jitter added to a JUST-CLOSED targeted read.
+	// A boot bucket close enqueues one settle per fleet symbol at the same instant; without
+	// spread all wake together and exhaust the REST budget and downstream write/compute paths.
+	targetedSettleSpread = 2 * time.Minute
+	// targetedCloseClockTolerance treats a bucket whose close is within this skew of local now
+	// as just closed, so a host clock slightly behind the venue still spreads the fleet settle.
+	targetedCloseClockTolerance = 5 * time.Second
+	DefaultMaxDelay             = 5 * time.Second
+	DefaultDelayFraction        = 0.8
+	DefaultPromoteBatch         = 128
+	RetryInitialDelay           = 5 * time.Second
+	RetryMaxDelay               = 5 * time.Minute
+	RetryBackoffFactor          = 2.0
+	RetryMaxAttempts            = 12
+	RetryAlertThreshold         = 10 * time.Minute
 
 	// budgetDeferralDelay is how long a job waits when the aggregate REST budget is exhausted.
 	// It is BACKPRESSURE, not a retry: no fetch was made, so the attempt must not move toward
@@ -76,21 +84,21 @@ const reconnectGapMaterialityFraction = 0.10
 
 // Manager orchestrates gap recovery using extracted subsystems.
 type Manager struct {
-	queue            *CoalescingQueue
-	clientPool       ClientPool
-	cb               CircuitBreaker
-	retry            RetryScheduler
-	writer           StorageWriter
-	validator        Validator
-	candlesVal       CandlesValidator
-	filler           GapFiller
-	exchangeFillers  map[string]GapFiller // per-exchange strategy
-	targetedMu       sync.Mutex
-	targetedSeen     map[string]int64 // key -> last bucket enqueued, one per symbol/timeframe
-	confirmedSeen    map[string]struct{}
-	closedRepairSeen map[string]struct{}
-	reproofSeen      map[string]struct{}
-	provider         LatestTimestampProvider
+	queue           *CoalescingQueue
+	clientPool      ClientPool
+	cb              CircuitBreaker
+	retry           RetryScheduler
+	writer          StorageWriter
+	validator       Validator
+	candlesVal      CandlesValidator
+	filler          GapFiller
+	exchangeFillers map[string]GapFiller // per-exchange strategy
+	targetedMu      sync.Mutex
+	targetedSeen    map[string]int64 // key -> last bucket enqueued, one per symbol/timeframe
+	confirmedSeen   map[string]struct{}
+	closedReadSeen  map[string]struct{}
+	reproofSeen     map[string]struct{}
+	provider        LatestTimestampProvider
 
 	// emptyMu guards the spans the venue CONFIRMED it has no data for. A gap that the
 	// exchange answers with zero candles (a weekend on a tokenized stock, a halt) is not a
@@ -120,6 +128,10 @@ type Manager struct {
 	// reproofSettleDelay spaces the two INLINE operator-proof reads. Defaults to
 	// inlineReproofSettleDelay; tests shorten it.
 	reproofSettleDelay time.Duration
+
+	// readbackBackoff schedules bounded re-reads of the just-repaired target: the hot writer
+	// is asynchronous, so an immediate readback can see the stale row.
+	readbackBackoff []time.Duration
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -180,12 +192,62 @@ func NewManager(store StorageWriter, maxWorkers int, tfReg *candle.TimeframeRegi
 		breaker:            newNoProgressBreaker(DefaultNoProgressK, DefaultNoProgressBackoff, DefaultFreshnessGraceMs),
 		budget:             newRESTBudget(DefaultRESTBudgetPerSec, DefaultRESTBudgetBurst),
 		reproofSettleDelay: inlineReproofSettleDelay,
+		readbackBackoff:    defaultReadbackBackoff(),
 		log:                log,
 	}
 	// Wire the retry scheduler back into the worker pipeline so deferred jobs are retried
 	// rather than logged and dropped.
 	m.retry.SetReenqueue(m.reenqueueRetryJob)
 	return m
+}
+
+// defaultReadbackBackoff sums to ~2s, covering the async hot-writer flush window.
+func defaultReadbackBackoff() []time.Duration {
+	return []time.Duration{
+		0, 50 * time.Millisecond, 150 * time.Millisecond, 300 * time.Millisecond, 500 * time.Millisecond, 1000 * time.Millisecond,
+	}
+}
+
+// readTargetedCandle reads the repaired bucket, re-reading with bounded backoff when poll is
+// enabled until the incoming values appear or the schedule/context ends. A query error stops early.
+func (m *Manager) readTargetedCandle(ctx context.Context, exchange, marketType, symbol, timeframe string, target int64, incoming candle.Candle, authoritative, poll bool) ([]candle.Candle, bool, error) {
+	schedule := m.readbackBackoff
+	if !poll || len(schedule) == 0 {
+		schedule = []time.Duration{0}
+	}
+	var stored []candle.Candle
+	for _, delay := range schedule {
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return stored, false, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return stored, false, err
+		}
+		var err error
+		stored, err = m.writer.GetCandlesByScoreRange(ctx, exchange, marketType, symbol, timeframe, target, target)
+		if err != nil {
+			return stored, false, err
+		}
+		if targetedReadbackMatches(stored, incoming, authoritative) {
+			return stored, true, nil
+		}
+	}
+	return stored, false, nil
+}
+
+func targetedReadbackMatches(stored []candle.Candle, incoming candle.Candle, authoritative bool) bool {
+	for _, c := range stored {
+		if sameTargetedValues(c, incoming, authoritative) {
+			return true
+		}
+	}
+	return false
 }
 
 // reenqueueRetryJob converts a due retry entry back into a RecoveryJob, preserving the attempt
@@ -305,41 +367,110 @@ func (m *Manager) Stats() GapRecoveryStats {
 	}
 }
 
-// EnqueueTargetedBucket asks for one closed bucket to be re-read from the exchange. A targeted
-// repair names a bucket and bypasses the reconnect materiality gate; conflating it with a bulk
-// job made the boot-bucket settle fetch something else and still report success.
-func (m *Manager) EnqueueTargetedBucket(exchangeID, marketType, symbol, timeframe string, bucketOpenTime int64) {
-	if bucketOpenTime <= 0 {
-		return
+// targetedSettleJitter returns a deterministic offset in [0, targetedSettleSpread) keyed by
+// the bucket identity, spreading a fleet-wide close without dropping any repair.
+func targetedSettleJitter(exchangeID, marketType, symbol, timeframe string, bucketOpenTime int64) time.Duration {
+	key := exchangeID + "|" + marketType + "|" + market.NormalizeSymbol(symbol) + "|" + timeframe + "|" + strconv.FormatInt(bucketOpenTime, 10)
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(key))
+	return time.Duration(h.Sum64() % uint64(targetedSettleSpread))
+}
+
+func targetedSeenKey(exchangeID, marketType, symbol, timeframe string) string {
+	return exchangeID + ":" + marketType + "|" + market.NormalizeSymbol(symbol) + "|" + timeframe
+}
+
+func closedReadKey(exchangeID, marketType, symbol, timeframe string, bucketOpenTime int64) string {
+	return targetedSeenKey(exchangeID, marketType, symbol, timeframe) + "|" + strconv.FormatInt(bucketOpenTime, 10)
+}
+
+// claimClosedReadLocked claims the shared closed-read phase and records the targeted-seen
+// bucket. Caller holds targetedMu.
+func (m *Manager) claimClosedReadLocked(exchangeID, marketType, symbol, timeframe string, bucketOpenTime int64) bool {
+	readKey := closedReadKey(exchangeID, marketType, symbol, timeframe, bucketOpenTime)
+	if m.closedReadSeen == nil {
+		m.closedReadSeen = make(map[string]struct{})
 	}
-	// ONE SETTLE PER SYMBOL, TIMEFRAME AND BUCKET. A restart marks the scope's open
-	// buckets incomplete; the close of each then asks for a targeted repair. Repeating
-	// the same bucket across restarts only burns REST weight: the read is idempotent.
-	seenKey := exchangeID + ":" + marketType + "|" + market.NormalizeSymbol(symbol) + "|" + timeframe
-	m.targetedMu.Lock()
+	if _, ok := m.closedReadSeen[readKey]; ok {
+		return false
+	}
+	if len(m.closedReadSeen) >= 8192 {
+		clear(m.closedReadSeen)
+	}
+	m.closedReadSeen[readKey] = struct{}{}
+	m.recordTargetedSeenLocked(exchangeID, marketType, symbol, timeframe, bucketOpenTime)
+	return true
+}
+
+// recordTargetedSeenLocked remembers the last bucket enqueued for a symbol/timeframe.
+// Caller holds targetedMu.
+func (m *Manager) recordTargetedSeenLocked(exchangeID, marketType, symbol, timeframe string, bucketOpenTime int64) {
 	if m.targetedSeen == nil {
 		m.targetedSeen = make(map[string]int64)
-	}
-	if last, ok := m.targetedSeen[seenKey]; ok && last == bucketOpenTime {
-		m.targetedMu.Unlock()
-		m.dropped.Add(1)
-		return
 	}
 	if len(m.targetedSeen) >= 8192 {
 		clear(m.targetedSeen)
 	}
-	m.targetedSeen[seenKey] = bucketOpenTime
-	m.targetedMu.Unlock()
+	m.targetedSeen[targetedSeenKey(exchangeID, marketType, symbol, timeframe)] = bucketOpenTime
+}
+
+// EnqueueTargetedBucket asks for one closed bucket to be re-read from the exchange. A targeted
+// repair names a bucket and bypasses the reconnect materiality gate; conflating it with a bulk
+// job made the boot-bucket settle fetch something else and still report success.
+func (m *Manager) EnqueueTargetedBucket(exchangeID, marketType, symbol, timeframe string, bucketOpenTime int64) {
+	m.enqueueTargetedBucket(exchangeID, marketType, symbol, timeframe, bucketOpenTime, false)
+}
+
+// EnqueueBootBucketSettle asks for the post-close read of the bucket that was open when the
+// process started, sharing the closed-read phase with EnqueueClosedBucketRepair.
+func (m *Manager) EnqueueBootBucketSettle(exchangeID, marketType, symbol, timeframe string, bucketOpenTime int64) {
+	m.enqueueTargetedBucket(exchangeID, marketType, symbol, timeframe, bucketOpenTime, true)
+}
+
+func (m *Manager) enqueueTargetedBucket(exchangeID, marketType, symbol, timeframe string, bucketOpenTime int64, authoritativeClosed bool) {
+	if bucketOpenTime <= 0 {
+		return
+	}
 	at := time.UnixMilli(bucketOpenTime)
+	tfMs, hasTF := candle.ParseTimeframeMs(timeframe)
+	closed := false
+	var closedAt time.Time
+	if hasTF && tfMs > 0 {
+		closedAt = at.Add(time.Duration(tfMs) * time.Millisecond)
+		closed = !time.Now().Add(targetedCloseClockTolerance).Before(closedAt)
+	}
+	if authoritativeClosed {
+		closed = true
+	}
+	// One settle per symbol, timeframe and bucket: repeating the same bucket only burns REST
+	// weight. Closed buckets share the authoritative-read phase with EnqueueClosedBucketRepair.
+	m.targetedMu.Lock()
+	claimed := false
+	if closed {
+		claimed = m.claimClosedReadLocked(exchangeID, marketType, symbol, timeframe, bucketOpenTime)
+	} else {
+		seenKey := targetedSeenKey(exchangeID, marketType, symbol, timeframe)
+		if last, ok := m.targetedSeen[seenKey]; !ok || last != bucketOpenTime {
+			m.recordTargetedSeenLocked(exchangeID, marketType, symbol, timeframe, bucketOpenTime)
+			claimed = true
+		}
+	}
+	m.targetedMu.Unlock()
+	if !claimed {
+		m.dropped.Add(1)
+		return
+	}
 	// A bucket that closed long ago is already settled; the settle grace exists for the one
 	// that JUST closed. Applying it to every historical repair turned 1300 exact buckets into
 	// 30+ minutes of worker sleep. The age is measured from the CLOSE, not the open.
 	delay := TargetedSettleDelay
-	if tfMs, ok := candle.ParseTimeframeMs(timeframe); ok {
+	if hasTF && tfMs > 0 {
 		// "Just closed" means the close is at most one bucket old: the newest closed bucket is
 		// always within the current interval of its close, whatever the wall-clock phase.
-		if closedAt := at.Add(time.Duration(tfMs) * time.Millisecond); time.Since(closedAt) > time.Duration(tfMs)*time.Millisecond+2*TargetedSettleDelay {
+		if time.Since(closedAt) > time.Duration(tfMs)*time.Millisecond+2*TargetedSettleDelay {
 			delay = 0
+		} else if closed {
+			delay += targetedSettleJitter(exchangeID, marketType, symbol, timeframe, bucketOpenTime)
 		}
 	}
 	job := RecoveryJob{
@@ -451,21 +582,13 @@ func (m *Manager) EnqueueClosedBucketRepair(exchangeID, marketType, symbol, time
 	if bucketOpenTime <= 0 {
 		return
 	}
-	seenKey := exchangeID + ":" + marketType + "|" + market.NormalizeSymbol(symbol) + "|" + timeframe + "|" + strconv.FormatInt(bucketOpenTime, 10) + "|postclose"
 	m.targetedMu.Lock()
-	if m.closedRepairSeen == nil {
-		m.closedRepairSeen = make(map[string]struct{})
-	}
-	if _, ok := m.closedRepairSeen[seenKey]; ok {
-		m.targetedMu.Unlock()
+	claimed := m.claimClosedReadLocked(exchangeID, marketType, symbol, timeframe, bucketOpenTime)
+	m.targetedMu.Unlock()
+	if !claimed {
 		m.dropped.Add(1)
 		return
 	}
-	if len(m.closedRepairSeen) >= 8192 {
-		clear(m.closedRepairSeen)
-	}
-	m.closedRepairSeen[seenKey] = struct{}{}
-	m.targetedMu.Unlock()
 
 	at := time.UnixMilli(bucketOpenTime)
 	job := RecoveryJob{
@@ -474,9 +597,9 @@ func (m *Manager) EnqueueClosedBucketRepair(exchangeID, marketType, symbol, time
 		Symbol:         symbol,
 		DisconnectTime: at,
 		ReconnectTime:  at,
-		// The bucket just closed; the exchange kline needs the settle window before it can be
-		// authoritative. This delay is what makes the first read pass IsAuthoritativeClosedTotal.
-		Delay:             TargetedSettleDelay,
+		// The exchange kline needs the settle window before it is authoritative; the jitter
+		// keeps a fleet-wide close from waking every read at once.
+		Delay:             TargetedSettleDelay + targetedSettleJitter(exchangeID, marketType, symbol, timeframe, bucketOpenTime),
 		TargetedTimeframe: timeframe,
 		TargetedBucket:    bucketOpenTime,
 		Priority:          true,
@@ -1391,24 +1514,21 @@ func (m *Manager) process(ctx context.Context, workerID int, job RecoveryJob) {
 		}
 
 		if targeted {
-			// An interior repair has no obligation to close unrelated holes. Compare the values
-			// the filler measured and require a successful write admission; neither claims the
-			// cold WAL has applied the row.
-			stored, queryErr := m.writer.GetCandlesByScoreRange(writeCtx, job.ExchangeID, internalMarketType, internalSymbol, tf, gapStart, gapStart)
+			// Compare the values the filler measured and require a successful write admission;
+			// the repair publishes through the async hot writer, so poll the readback briefly
+			// instead of treating a stale first read as a mismatch.
 			fetchedTarget := len(historicalCandles) > 0
-			matchesTarget := false
 			var incoming candle.Candle
 			if fetchedTarget {
 				incoming = historicalCandles[len(historicalCandles)-1]
-				for _, c := range stored {
-					if sameTargetedValues(c, incoming, result.TakerVolumesAuthoritative) {
-						matchesTarget = true
-						break
-					}
-				}
 			}
 			bucketOpen := gapStart >= currentBucket
 			confirmedEmpty := targetedEmpty && m.BucketConfirmedEmpty(job.ExchangeID, internalMarketType, internalSymbol, tf, gapStart)
+			poll := fetchedTarget && !bucketOpen && !targetedWriteFailed && !targetedEmpty
+			stored, matchesTarget, queryErr := m.readTargetedCandle(
+				writeCtx, job.ExchangeID, internalMarketType, internalSymbol, tf, gapStart,
+				incoming, result.TakerVolumesAuthoritative, poll,
+			)
 			validTarget := queryErr == nil && matchesTarget && fetchedTarget && !targetedWriteFailed
 			validation := classifyTargetedValidation(queryErr, fetchedTarget, matchesTarget, targetedWriteFailed, targetedEmpty, bucketOpen, confirmedEmpty, len(stored))
 			if validTarget {

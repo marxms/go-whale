@@ -82,7 +82,9 @@ func TestClosedMarkedBucketEnqueuesPostCloseRepairThroughTheSinks(t *testing.T) 
 		tf       = "5m"
 	)
 	step := int64(5 * 60 * 1000)
-	closedTS := candle.BucketTimestamp(time.Now().Add(-time.Hour).UnixMilli(), tf)
+	// A future bucket keeps the first enqueue genuinely in the open phase at wall-clock time;
+	// the engine close callbacks below drive the post-close phase for the same identity.
+	closedTS := candle.BucketTimestamp(time.Now().Add(10*time.Minute).UnixMilli(), tf)
 	m.EnqueueTargetedBucket(exchange, market, symbol, tf, closedTS)
 	if got := m.Stats().Enqueued; got != 1 {
 		t.Fatalf("open-bucket enqueue = %d, want 1", got)
