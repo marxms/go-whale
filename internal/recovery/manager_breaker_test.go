@@ -83,6 +83,7 @@ func newTestManager(f GapFiller, w StorageWriter, p LatestTimestampProvider) *Ma
 	m := NewManager(w, 1, candle.NewTimeframeRegistry([]string{"1m"}))
 	m.clientPool = fakeClientPool{}
 	m.validator = passValidator{}
+	m.readbackBackoff = []time.Duration{0}
 	m.SetFiller(f)
 	if p != nil {
 		m.SetTimestampProvider(p)

@@ -51,13 +51,42 @@ substitute for the production measurement.
 Health distinguishes absent coverage, stale data and a healthy component. A
 component that is not mounted is never reported healthy.
 
+Per-partition fields: `partitions[]` carries `id`, `symbols`, `frames`,
+`last_frame_age_ms`, `reconnects`, `restores`, close evidence and `silent_symbols`;
+`silent_partitions[]` names a partition above the declared silent fraction with a
+fresh sister. `feed_reconnect_exhausted` is terminal: the bounded redial spent its
+attempts and does not retry on its own. `timeframe_freshness[]` reports the age of
+each served timeframe's newest bucket, so a frozen derived timeframe is visible under
+a live 5m. Those probes read a published snapshot and never wait on the watchdog's
+`klineMu`; a feed that is being re-dialed is reported from its last coherent state
+instead of stalling the 3 s healthcheck.
+
+Hot-tier write-behind: `hot_writer_depth` and `hot_writer_oldest_pending_seconds`
+show a slow Redis before it costs data; `hot_writer_dropped_total`,
+`hot_writer_failed_total` and `hot_writer_coalesced_total` count refusals, failed
+flushes (the batch is requeued) and same-bar replacements. `cold_pending_depth` is
+the CUMULATIVE count of cold refusals per exchange/market since process start — the
+bars are marked (`cold:pending:*`, 24 h TTL) and repaired; it is not a live depth.
+Additive diagnostics: `membership_census` compares subscriptions, attached kline
+partitions, muted symbols and `muted_attached` (muted symbols that still have an
+attached producer) without changing the verdict; `cold_health` reports
+last commit/enqueue/fence ages plus pending, quarantined and blocked phase when a
+cold tier is wired; partition rows also carry `redials`, `last_close_age_ms`,
+`first_cause`, `handler_p99_bucket_ms` and `pong_rtt_p99_ms`. A frozen served
+timeframe marks the `timeframe_freshness` component `degraded` (never 503).
+
 The fleet-liveness gate uses the per-symbol persisted candle on the fastest
 timeframe and reports a scope unhealthy when more than 20% of its **monitored**
 symbols are stale. Venue TradFi markets (Binance `underlyingType` other than
 `COIN`, e.g. tokenized equities and commodities) are excluded from that
 denominator: they follow their own trading hours, and a closed equity market is
-not a broken crypto feed. Their WebSocket connection health and gap recovery
-still apply, and `/api/subscriptions` lists them.
+not a broken crypto feed. The same venue-session symbols are exempt from the
+partition-liveness denominator and from post-reconnect resubscribe verification,
+while staying in the partition ledger so they remain assigned, redialed and
+gap-recovered; `/api/subscriptions` lists them. Cold completeness gauges count
+only repairable buckets: venue-confirmed-empty spans and symbols whose initial
+seed is still in flight are excluded (`cold_seed_inflight_skipped_total` counts
+the seed-time skips) and re-evaluated after the seed completes.
 
 ## Shutdown
 
@@ -67,18 +96,18 @@ is idempotent; a second signal is not required.
 
 ## WebSocket edge
 
-The WS edge is opt-in. It mounts only when both
-`GOWHALE_REALTIME_WS_TICKET_SECRET` and `GOWHALE_REALTIME_WS_MINT_TOKEN` are set
+The WS edge is opt-in. It mounts when `GOWHALE_REALTIME_WS_TICKET_SECRET` is set
 to at least 32 random bytes, and `GOWHALE_REALTIME_WS_ALLOWED_ORIGINS` lists the
-browser origins. The authenticating gateway must verify the user and inject
-`X-Gowhale-Mint-Token` on `/api/ws-ticket`; the mint endpoint is not a user-auth
-boundary by itself. Tickets are short-lived and the response carries
-`Cache-Control: no-store`. Connections and subscriptions are capped by
-`GOWHALE_REALTIME_WS_MAX_CONNECTIONS` and
-`GOWHALE_REALTIME_WS_MAX_SCOPES_PER_CONNECTION`; scopes are validated against the
-capability matrix. The WS feed itself is the in-process distribution hub; Redis
-Pub/Sub is a separate producer for external consumers. The example Compose does not
-set the secrets, so its WS routes are absent by design.
+browser origins. `GOWHALE_REALTIME_WS_MINT_TOKEN` is optional: when set, the
+authenticating gateway must verify the user and inject `X-Gowhale-Mint-Token` on
+`/api/ws-ticket`; when absent, `/api/ws-ticket` must stay behind the gateway's JWT
+`auth_request`, because the mint endpoint is not a user-auth boundary by itself.
+Tickets are short-lived and the response carries `Cache-Control: no-store`.
+Connections and subscriptions are capped by `GOWHALE_REALTIME_WS_MAX_CONNECTIONS`
+and `GOWHALE_REALTIME_WS_MAX_SCOPES_PER_CONNECTION`; scopes are validated against
+the capability matrix. The WS feed itself is the in-process distribution hub;
+Redis Pub/Sub is a separate producer for external consumers. The example Compose
+does not set the secrets, so its WS routes are absent by design.
 
 ## `noeviction` boot refusal
 

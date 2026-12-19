@@ -9,6 +9,16 @@ import (
 	"github.com/marxms/go-whale/internal/trade"
 )
 
+// Trade buffer sizing defaults shared by every exchange adapter and by config.
+const (
+	// DefaultTradeBufferSize is the per-symbol trade buffer capacity used when the
+	// configured TradeBufferSize is zero (see docs/decisions/0043).
+	DefaultTradeBufferSize = 12000
+	// TradeInitialPrealloc bounds eager slice allocation per symbol; a buffer still
+	// grows up to its configured capacity when the symbol actually fills.
+	TradeInitialPrealloc = 500
+)
+
 // Canonical source errors. Adapters translate vendor/protocol failures onto these
 // sentinels at the boundary; consumers match with errors.Is and never with vendor
 // strings or concrete error types. This is the error half of the anti-corruption
@@ -96,6 +106,23 @@ type BufferFillAware interface {
 	GetBufferFillRatio(symbol string) float64
 }
 
+// BufferStats is the per-symbol trade-buffer snapshot the sampler publishes.
+// Current and Max are counts, Capacity is the resolved cap, and LastDrain is
+// when the buffer was last emptied (zero before the first drain).
+type BufferStats struct {
+	Current   int
+	Max       int
+	Capacity  int
+	LastDrain time.Time
+}
+
+// BufferStatsAware is the optional interface through which a Source exposes
+// the exact fill, max fill, resolved cap and drain clock per symbol. It is
+// sampled on a timer, never per trade, so the hot path pays nothing.
+type BufferStatsAware interface {
+	GetBufferStats(symbol string) (BufferStats, bool)
+}
+
 // SharedSubscriptionClient marks clients that multiplex multiple symbols
 // over shared transport resources and should not be closed from per-symbol unsubscribe paths.
 type SharedSubscriptionClient interface {
@@ -167,6 +194,6 @@ type ClientConfig struct {
 	// Takes precedence over RecoveryCallback if both are set.
 	GapRecovery GapRecoveryQueue
 
-	// TradeBufferSize overrides per-symbol trade buffer capacity (default: BinanceTradeBufferSize)
+	// TradeBufferSize overrides per-symbol trade buffer capacity (default: adapter default, 12000)
 	TradeBufferSize int
 }

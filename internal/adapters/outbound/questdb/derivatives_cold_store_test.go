@@ -40,7 +40,11 @@ type fakeLineSender struct {
 
 	current ilpLine
 	atErr   error
-	flushRr error
+	// atErrByTs rejects only the named bucket, reproducing a row-level ILP rejection while the
+	// rest of the batch is accepted.
+	atErrByTs map[int64]error
+	flushRr   error
+	onFlush   func()
 }
 
 func newFakeLineSender() *fakeLineSender { return &fakeLineSender{} }
@@ -94,6 +98,9 @@ func (f *fakeLineSender) At(_ context.Context, ts time.Time) error {
 	if f.atErr != nil {
 		return f.atErr
 	}
+	if err := f.atErrByTs[ts.UnixMilli()]; err != nil {
+		return err
+	}
 	// THE PROTOCOL REFUSAL COMES OUT HERE, as in the real client: it accumulates `lastErr`
 	// and only returns it at `At()`, and the line is NOT emitted.
 	if f.current.err != nil {
@@ -108,6 +115,9 @@ func (f *fakeLineSender) AtNow(ctx context.Context) error { return f.At(ctx, tim
 
 func (f *fakeLineSender) Flush(context.Context) error {
 	f.flushes++
+	if f.onFlush != nil {
+		f.onFlush()
+	}
 	return f.flushRr
 }
 

@@ -26,6 +26,11 @@ type coldWireFixture struct {
 	rows      [][][]byte
 	legacy    bool
 	rowsError bool
+	// fields overrides the candle shape so other grouped reads (e.g. completeness) reuse the
+	// same real pgx decoding instead of a second wire double.
+	fields []pgproto3.FieldDescription
+	// queries receives each simple-protocol query text when non-nil (buffered by the caller).
+	queries chan string
 }
 
 // Only the transport is a fixture: QueryRange, pgx decoding and the cold fold are real.
@@ -113,15 +118,24 @@ func serveColdWire(conn net.Conn, fixture coldWireFixture) error {
 		case *pgproto3.Terminate:
 			return nil
 		case *pgproto3.Query:
+			if fixture.queries != nil {
+				select {
+				case fixture.queries <- query.String:
+				default:
+				}
+			}
 			if fixture.legacy && strings.Contains(query.String, "taker_sell_volume") {
 				backend.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: "42703", Message: "column taker_sell_volume does not exist"})
 			} else {
-				fields := []pgproto3.FieldDescription{{Name: []byte("timestamp"), DataTypeOID: 1114, DataTypeSize: 8}}
-				for _, name := range []string{"open", "high", "low", "close", "volume", "taker_buy_volume", "taker_sell_volume"} {
-					fields = append(fields, pgproto3.FieldDescription{Name: []byte(name), DataTypeOID: 701, DataTypeSize: 8})
-				}
-				if fixture.legacy {
-					fields = fields[:7]
+				fields := fixture.fields
+				if fields == nil {
+					fields = []pgproto3.FieldDescription{{Name: []byte("timestamp"), DataTypeOID: 1114, DataTypeSize: 8}}
+					for _, name := range []string{"open", "high", "low", "close", "volume", "taker_buy_volume", "taker_sell_volume"} {
+						fields = append(fields, pgproto3.FieldDescription{Name: []byte(name), DataTypeOID: 701, DataTypeSize: 8})
+					}
+					if fixture.legacy {
+						fields = fields[:7]
+					}
 				}
 				backend.Send(&pgproto3.RowDescription{Fields: fields})
 				for _, row := range fixture.rows {

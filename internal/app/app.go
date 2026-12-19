@@ -14,6 +14,7 @@ import (
 	binancesdk "github.com/marxms/go-whale/internal/adapters/outbound/binance"
 	"github.com/marxms/go-whale/internal/adapters/outbound/binancerest"
 	"github.com/marxms/go-whale/internal/adapters/outbound/binancews"
+	"github.com/marxms/go-whale/internal/adapters/outbound/bingx"
 	"github.com/marxms/go-whale/internal/adapters/outbound/exchange"
 	"github.com/marxms/go-whale/internal/adapters/outbound/questdb"
 	redisstore "github.com/marxms/go-whale/internal/adapters/outbound/redis"
@@ -62,12 +63,21 @@ type App struct {
 	klineSymbols []string
 	// klineGapHeads keeps the earliest head across partial failed replacement attempts.
 	klineGapHeads klineGapHeads
-	// klineBackoff spaces watchdog redials after repeated failures. The failure
-	// count resets only after the feed has stayed healthy for StableAfter.
-	klineBackoff      binancews.Backoff
-	klineFailures     int
-	klineHealthySince time.Time
-	klineNextAttempt  time.Time
+	// klineBackoff spaces ONE partition's redials after repeated failures. Each partition owns its
+	// episode; there is no process-wide counter or terminal latch.
+	klineBackoff binancews.Backoff
+	// klinePartitionEpisodes is the per-partition redial cadence, keyed by the partition identity
+	// RestartPartition preserves across a redial. Only that partition's entry is cleared when it
+	// delivers a frame again.
+	klinePartitionEpisodes map[int]*klinePartitionEpisode
+	// klineSilenceHeldLogAt throttles the warning for a silent partition held open because its
+	// symbols show no recent trade; without it a quiet one-symbol partition logs every 30s.
+	klineSilenceHeldLogAt map[int]time.Time
+	// Health probes must NEVER block on klineMu: the watchdog holds it across Stop/Start, whose
+	// dials are bounded at 40 s, while the compose healthcheck times out at 3 s. These atomics
+	// publish the last coherent state; a probe TRYs the lock and falls back to them.
+	klineFeedSnap  atomic.Value // klineFeedHolder
+	klineScopeSnap atomic.Value // string
 	// klinePendingAttach holds symbols a previous attach failed on: already subscribed and
 	// seeded, so no later discovery cycle classifies them as new.
 	klinePendingAttach []string
@@ -87,11 +97,14 @@ type App struct {
 	serverProbe  redisstore.RedisServerProbe
 	store        *redisstore.CombinedStore
 	tieredStore  *engine.TieredStore
+	hotWriter    hotWriter
 	candleEngine *engine.CandleEngine
 	qdbPipeline  *questdb.Pipeline
 	qdbStore     *questdb.Store
 	derivStore   *redisstore.DerivativesRedisStore
 	handler      *ingestion.StreamTradeHandler
+	// tradeRecency overrides the handler for tests; nil reads a.handler.
+	tradeRecency tradeRecencySource
 	manager      *ingestion.HybridManager
 	// discovery resolves the venue symbol universe. It is a port so the core
 	// does not depend on the adapter that implements the liquidity ranking.
@@ -99,10 +112,24 @@ type App struct {
 	// nonCoinSymbols holds the venue markets whose underlying is TradFi (EQUITY,
 	// COMMODITY, ...). They follow the venue's own trading hours, so the fleet-liveness
 	// denominator excludes them; their WebSocket health and gap recovery still apply.
-	nonCoinSymbols     sync.Map
+	nonCoinSymbols sync.Map
+	coldPending    sync.Map // exchange:market_type -> *atomic.Int64, the marked-not-durable depth
+	// coldMarker* is the single owner of the `cold_pending` marker write. The reader only
+	// enqueues: a Redis write there turns a stalled Redis into a silent partition.
+	coldMarkerMu         sync.Mutex
+	coldMarkerQueue      chan questdb.ColdID
+	coldMarkerStop       chan struct{}
+	coldMarkerDone       chan struct{}
+	coldMarkerStarted    bool
+	coldMarkerClosed     bool
+	coldMarkerStopClosed bool
+	coldMarkerDropped    atomic.Int64
+	// coldMarkerWrite is the observability write seam; nil uses the shared Redis client.
+	coldMarkerWrite    func(ctx context.Context, key string, ttl time.Duration) error
 	metrics            AppMetrics
 	streamMetrics      streaming.Metrics
 	binanceMetrics     binancesdk.Metrics
+	bingxMetrics       bingx.Metrics
 	ingestionMetrics   ingestion.Metrics
 	engineMetrics      engine.Metrics
 	collectorMetrics   collector.Metrics
@@ -116,6 +143,13 @@ type App struct {
 	healthRedisMetrics health.RedisBudgetMetrics
 	metricsCollector   *httpapi.MetricsCollector
 	metricsHandler     http.Handler
+	marketDataMetrics  httpapi.MarketDataMetrics
+	healthSink         health.GaugeSink
+	// membershipCensusMu guards lastMembershipCensus, the change-detection key for the bounded
+	// membership census log. The sampler is single-goroutine in production; the lock keeps
+	// direct test calls race-free.
+	membershipCensusMu   sync.Mutex
+	lastMembershipCensus string
 	// livenessHysteresis requires two consecutive failing samples before a scope is
 	// published as stale, so one missed read does not flip /health to 503.
 	livenessHysteresis livenessHysteresis
@@ -139,6 +173,7 @@ type App struct {
 	// CONSTRUCTION and not in `Run`. The rule lives in the QuestDB adapter.
 	bootMigration    questdb.BootMigrationOutcome
 	coldCompleteness *engine.ColdCompletenessMonitor
+	seedTracker      seedInFlight
 	// marginBrackets holds the tier-1 maintenance margin rate per symbol, reloaded on a
 	// timer and served alongside the subscription catalog.
 	marginBrackets    *binancerest.MarginBracketCatalog
@@ -282,6 +317,23 @@ func (a *App) wireCandleSinks() {
 	a.candleEngine.OnSeedGap(func(key engine.CompositeKey, timestamp int64) {
 		if a.gapRecovery != nil {
 			a.gapRecovery.EnqueueTargetedBucket(key.Exchange, key.MarketType, key.Symbol, key.Timeframe, timestamp)
+		}
+	})
+	// A first repair that leaves a bucket marked requests the SECOND independent settled read.
+	// The manager owns the bound (one per bucket per episode), the settle delay, the REST budget
+	// and the retry policy; the engine only reports the state it can see.
+	a.candleEngine.OnRepairConfirmationNeeded(func(key engine.CompositeKey, timestamp int64) {
+		if a.gapRecovery != nil {
+			a.gapRecovery.EnqueueConfirmation(key.Exchange, key.MarketType, key.Symbol, key.Timeframe, timestamp)
+		}
+	})
+	// A bucket that closes carrying a mark gets its first authoritative read now; until the close
+	// it could only receive a non-authoritative open-bucket snapshot, which asks for no
+	// confirmation. The phase-specific dedupe key keeps the earlier open-bucket request from
+	// suppressing this one.
+	a.candleEngine.OnClosedBucketMarked(func(key engine.CompositeKey, timestamp int64) {
+		if a.gapRecovery != nil {
+			a.gapRecovery.EnqueueClosedBucketRepair(key.Exchange, key.MarketType, key.Symbol, key.Timeframe, timestamp)
 		}
 	})
 }

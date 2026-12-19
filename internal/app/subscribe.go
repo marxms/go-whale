@@ -22,6 +22,50 @@ import (
 // Subscription admission rules live in their owning packages; the functions below assemble
 // the graph and translate configuration into typed inputs.
 
+// resolveScopeSymbols resolves a scope's BOOT symbol list — explicit config first, discovery
+// otherwise — then normalizes it, enforces discovery.max_assets and arms the store's fleet with
+// the final list.
+//
+// ARMING HAPPENS BEFORE ANY SUBSCRIBE, SEED OR BACKFILL. The fleet guard refuses AddActiveSymbol
+// for a symbol outside a KNOWN fleet, but an UNKNOWN scope admits everything. The boot clears the
+// registry and then seeds/backfills for a while; if the fleet is armed only on the periodic
+// discovery's first tick, every one of those writes re-registers a deranked symbol, the
+// subscriptions surface exceeds max_assets, and the orphan reconcile treats the registry as its
+// own authority. The caller must not subscribe, seed or backfill until this returns.
+func (a *App) resolveScopeSymbols(ctx context.Context, exCfg config.ExchangeConfig, exchangeID market.Exchange, marketType market.MarketType) ([]string, error) {
+	symbols := exCfg.Symbols
+	if len(symbols) == 0 && exCfg.Discovery.Enabled {
+		discovered, err := a.discovery.DiscoverSymbols(ctx, exchangeID, marketType, exCfg.Discovery.MaxAssets)
+		if err != nil {
+			return nil, err
+		}
+		symbols = discovered
+		a.logger().Info("symbols discovered", "symbols", len(symbols), "exchange", exCfg.ID, "market_type", exCfg.MarketType)
+	}
+
+	for i, symbol := range symbols {
+		symbols[i] = market.NormalizeSymbol(symbol)
+	}
+
+	// Enforce discovery.max_assets here too, so the streamed set cannot exceed the operator's
+	// ceiling; liquidity-DESC order drops the least-liquid tail.
+	discoveredCount := len(symbols)
+	symbols, dropped := market.EnforceMaxAssets(symbols, exCfg.Discovery.MaxAssets)
+	if dropped > 0 {
+		a.logger().Warn("discovery exceeded max_assets; enforcing ceiling",
+			"exchange", exCfg.ID, "market_type", exCfg.MarketType, "symbols", discoveredCount, "max_assets", exCfg.Discovery.MaxAssets, "dropped", dropped)
+	}
+
+	// ARM THE GUARD WITH THE FINAL LIST. Everything after this point — batch attach, the
+	// per-symbol AddActiveSymbol, the seed and every gap backfill — writes through a store that
+	// can now refuse an outsider. The periodic discovery arms it again before adding new symbols;
+	// a boot that left it unarmed admitted 530 symbols for a 500 ceiling.
+	if a.redisStore != nil {
+		a.redisStore.SetFleet(exCfg.ID, marketType.String(), symbols)
+	}
+	return symbols, nil
+}
+
 func (a *App) autoSubscribe(ctx context.Context) {
 	if len(a.cfg.Exchanges) == 0 {
 		a.logger().Info("no exchanges configured")
@@ -107,16 +151,11 @@ func (a *App) autoSubscribe(ctx context.Context) {
 				}
 			}
 
-			symbols := exCfg.Symbols
-			if len(symbols) == 0 && exCfg.Discovery.Enabled {
-				discovered, err := a.discovery.DiscoverSymbols(ctx, exchangeID, marketType, exCfg.Discovery.MaxAssets)
-				if err != nil {
-					a.logger().Error("asset discovery failed", "exchange", exCfg.ID, "error", err)
-					a.streamMetrics.IncStartupFailure(exCfg.ID, metricMarket, streaming.StartupStageDiscovery)
-					return
-				}
-				symbols = discovered
-				a.logger().Info("symbols discovered", "symbols", len(symbols), "exchange", exCfg.ID, "market_type", exCfg.MarketType)
+			symbols, err := a.resolveScopeSymbols(ctx, exCfg, exchangeID, marketType)
+			if err != nil {
+				a.logger().Error("asset discovery failed", "exchange", exCfg.ID, "error", err)
+				a.streamMetrics.IncStartupFailure(exCfg.ID, metricMarket, streaming.StartupStageDiscovery)
+				return
 			}
 
 			if len(symbols) == 0 {
@@ -126,19 +165,6 @@ func (a *App) autoSubscribe(ctx context.Context) {
 				a.streamMetrics.IncStartupFailure(exCfg.ID, metricMarket, streaming.StartupStageNoSymbols)
 				a.streamMetrics.SetLiveness(exCfg.ID, metricMarket, false)
 				return
-			}
-
-			for i, symbol := range symbols {
-				symbols[i] = market.NormalizeSymbol(symbol)
-			}
-
-			// Enforce discovery.max_assets here too, so the streamed set cannot exceed the
-			// operator's ceiling; liquidity-DESC order drops the least-liquid tail.
-			discoveredCount := len(symbols)
-			symbols, dropped := market.EnforceMaxAssets(symbols, exCfg.Discovery.MaxAssets)
-			if dropped > 0 {
-				a.logger().Warn("discovery exceeded max_assets; enforcing ceiling",
-					"exchange", exCfg.ID, "market_type", exCfg.MarketType, "symbols", discoveredCount, "max_assets", exCfg.Discovery.MaxAssets, "dropped", dropped)
 			}
 
 			// There is no QuestDB-side orphan reconcile: QuestDB 8.2.3 has no row DELETE, so
@@ -165,7 +191,7 @@ func (a *App) autoSubscribe(ctx context.Context) {
 				return
 			}
 			a.recordListingFloors(exCfg.ID, string(marketType), symbols, mkts)
-			a.recordNonCoinSymbols(exCfg.ID, marketType.String(), mkts)
+			a.recordNonCoinSymbols(exCfg.ID, marketType, mkts)
 
 			adapter := market.NewAdapter(exchangeID)
 			marketTypeFilter, err := adapter.ToExchange(marketType)
@@ -174,6 +200,12 @@ func (a *App) autoSubscribe(ctx context.Context) {
 				return
 			}
 			valid := market.ValidSymbolsFiltered(mkts, marketTypeFilter)
+
+			// Mark the whole boot fleet before registering active symbols so queued seeds
+			// are not reported as permanent gaps by the completeness monitor.
+			for _, symbol := range symbols {
+				a.seedTracker.Begin(exCfg.ID, string(marketType), symbol)
+			}
 
 			// successCount counts symbols that both subscribed and seeded cleanly; seed
 			// failures are tracked separately because they leave a degraded, not healthy, state.
@@ -194,6 +226,13 @@ func (a *App) autoSubscribe(ctx context.Context) {
 					subscribedMu.Lock()
 					subscribedSymbols[symKey] = struct{}{}
 					subscribedMu.Unlock()
+					// The active registry is the fleet the streamer SERVES, not the subset whose
+					// history has finished seeding. Registering right after the attach keeps the
+					// analyzer's universe stable across a restart instead of collapsing until the
+					// boot seeder completes (measured 2026-11-23: 500 -> 302, ~20 min to recover).
+					if err := a.redisStore.AddActiveSymbol(ctx, exCfg.ID, string(marketType), symbol); err != nil {
+						a.logger().Warn("failed to register active symbol", "symbol", symbol, "error", err)
+					}
 				}
 				// Heal the hole this startup left in the open bucket, right after the fleet is
 				// live. Marking must come first: under venue ownership the venue veto discards
@@ -206,7 +245,9 @@ func (a *App) autoSubscribe(ctx context.Context) {
 				if a.candleEngine != nil {
 					marked := 0
 					for _, tf := range candle.BootGapMarkTimeframes(binancesdk.KlineFeedInterval, a.cfg.CandleEngine.Timeframes) {
-						marked += a.candleEngine.MarkOpenBucketGapped(exCfg.ID, string(marketType), tf, symbols)
+						marks := a.candleEngine.MarkOpenBucketGapped(exCfg.ID, string(marketType), tf, symbols)
+						marked += len(marks)
+						a.candleEngine.RepairAncestors(exCfg.ID, string(marketType), tf, marks)
 					}
 					if marked > 0 {
 						a.logger().Warn("boot gap: open buckets marked incomplete", "buckets", marked, "exchange", exCfg.ID, "market_type", exCfg.MarketType)
@@ -272,6 +313,7 @@ func (a *App) autoSubscribe(ctx context.Context) {
 				if batchAttached == 0 {
 					if err := a.manager.Subscribe(ctx, symbol, exCfg.ID, marketType); err != nil {
 						a.logger().Error("failed to subscribe", "symbol", symbol, "error", err)
+						a.seedTracker.End(exCfg.ID, string(marketType), symbol)
 						a.streamMetrics.IncStartupFailure(exCfg.ID, metricMarket, streaming.StartupStageSubscribe)
 						countMu.Lock()
 						subscribeErrorCount++
@@ -283,6 +325,9 @@ func (a *App) autoSubscribe(ctx context.Context) {
 					subscribedMu.Lock()
 					subscribedSymbols[symKey] = struct{}{}
 					subscribedMu.Unlock()
+					if err := a.redisStore.AddActiveSymbol(ctx, exCfg.ID, string(marketType), symbol); err != nil {
+						a.logger().Warn("failed to register active symbol", "symbol", symbol, "error", err)
+					}
 
 					if idx < len(symbols)-1 {
 						time.Sleep(ingestion.SubscribePacing)
@@ -291,6 +336,7 @@ func (a *App) autoSubscribe(ctx context.Context) {
 
 				symbol := symbol
 				seedGrp.Go(func() error {
+					defer a.seedTracker.End(exCfg.ID, string(marketType), symbol)
 					// Wait for this symbol's stream to deliver before snapshotting, so the REST
 					// and live windows overlap. The scope-wide deadline bounds the wait.
 					if !recovery.AwaitSymbolDelivery(ctx, probe, exCfg.ID, string(marketType), symbol, deliveryDeadline, recovery.BootDeliveryPoll) {

@@ -14,6 +14,7 @@ package health
 
 import (
 	"math"
+	"sort"
 	"sync"
 	"sync/atomic"
 )
@@ -22,6 +23,7 @@ import (
 type entry struct {
 	lastSeenAtMs atomic.Int64 // wall-clock ms of the last ingested message
 	partitionID  atomic.Int32 // owning connection partition; -1 until assigned
+	quiet        atomic.Bool  // venue-session (TradFi) symbol: silence is not death
 }
 
 // Ledger is a concurrent symbol -> freshness map.
@@ -60,6 +62,38 @@ func (l *Ledger) Assign(symbol string, partitionID int) {
 	l.get(symbol).partitionID.Store(int32(partitionID))
 }
 
+// MarkQuiet marks a venue-session (TradFi) symbol: it stays in membership and redial,
+// but its silence is not evidence of a dead partition.
+func (l *Ledger) MarkQuiet(symbol string) {
+	l.get(symbol).quiet.Store(true)
+}
+
+// IsQuiet reports whether symbol was classified as a venue-session (TradFi) symbol.
+func (l *Ledger) IsQuiet(symbol string) bool {
+	if v, ok := l.entries.Load(symbol); ok {
+		return v.(*entry).quiet.Load()
+	}
+	return false
+}
+
+// SymbolsForPartition returns the symbols assigned to one partition, sorted so a redial is
+// deterministic.
+//
+// It is the membership authority for a partition-scoped reconnect. The ledger is written on the
+// combined dial AND on a dynamic Subscribe (which attaches to partition 0), so it sees every path
+// that changes ownership — which a snapshot taken at dial time does not.
+func (l *Ledger) SymbolsForPartition(partitionID int) []string {
+	out := make([]string, 0, 32)
+	l.entries.Range(func(key, value any) bool {
+		if int(value.(*entry).partitionID.Load()) == partitionID {
+			out = append(out, key.(string))
+		}
+		return true
+	})
+	sort.Strings(out)
+	return out
+}
+
 // LastSeen returns the last-seen wall-clock ms for symbol (0,false if unknown).
 func (l *Ledger) LastSeen(symbol string) (int64, bool) {
 	if v, ok := l.entries.Load(symbol); ok {
@@ -93,6 +127,9 @@ func (l *Ledger) PartitionStaleness(nowMs, thresholdMs int64) map[int]PartitionS
 	stats := make(map[int]PartitionStat)
 	l.entries.Range(func(_, v any) bool {
 		e := v.(*entry)
+		if e.quiet.Load() {
+			return true // venue-session symbol: silence is not a dead partition
+		}
 		pid := int(e.partitionID.Load())
 		if pid < 0 {
 			return true // not yet assigned to a partition

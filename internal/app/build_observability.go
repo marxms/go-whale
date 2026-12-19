@@ -30,6 +30,7 @@ func (a *App) buildObservability() (*prommetrics.Provider, error) {
 	}
 	a.streamMetrics = provider.Streaming()
 	a.binanceMetrics = provider.Binance()
+	a.bingxMetrics = provider.BingX()
 	a.ingestionMetrics = provider.Ingestion()
 	a.engineMetrics = provider.Engine()
 	a.collectorMetrics = provider.Collector()
@@ -40,6 +41,7 @@ func (a *App) buildObservability() (*prommetrics.Provider, error) {
 	a.realtimeMetrics = provider.Realtime()
 	a.netdiagMetrics = provider.Netdiag()
 	a.healthRedisMetrics = provider.HealthRedis()
+	a.marketDataMetrics = provider.MarketDataMetrics()
 	a.netdiagCorrelator = netdiag.New()
 	a.netdiagCorrelator.SetMetrics(a.netdiagMetrics)
 

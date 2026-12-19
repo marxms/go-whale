@@ -93,6 +93,14 @@ func CompletenessLookbackFor(timeframe string) time.Duration {
 	return CompletenessLookback
 }
 
+// GapBucket names ONE closed bucket the durable tier does not hold. The completeness scan
+// turns each into a targeted repair: re-fetching a whole window per symbol is what flooded
+// the cold pipeline and left the visible gap waiting behind thousands of re-admissions.
+type GapBucket struct {
+	Symbol    string
+	Timestamp int64
+}
+
 // ExpectedBuckets returns how many closed buckets SHOULD exist between minMs and maxMs
 // (inclusive) for a timeframe of tfMs. Pure, so it is unit-testable without a database.
 // Guards invalid input (returns 0) so a degenerate scope never reports phantom gaps.
@@ -120,4 +128,8 @@ type ScopeCompleteness struct {
 	// SymbolsPresent is how many DISTINCT symbols returned any row for this scope
 	// inside the lookback window. Zero means the scope wrote nothing at all.
 	SymbolsPresent int
+	// GapSymbols names the symbols that are missing at least one bucket. The backfill must
+	// enqueue THESE, not the whole active set: enqueuing a full scope for one lagging symbol
+	// turns a bounded repair into a fleet-wide re-fetch every scan.
+	GapSymbols []string
 }

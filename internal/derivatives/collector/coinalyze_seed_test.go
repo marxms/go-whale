@@ -454,3 +454,63 @@ func TestSeed_ASymbolRefusedNowAndListedLaterIsStillSeeded(t *testing.T) {
 		t.Errorf("cycle 3's tail covered %q; it belongs to whoever was already seeded", got)
 	}
 }
+
+// TestPlanCycle_FinestTailFirst pins the multi-timeframe order: the 5m tail is the frame that
+// must be current, and with the coarsest-first seed order it was the LAST group of a ~4.5h
+// cycle — the durable 5m derivatives measured 353 minutes behind. The finest tail leads; the
+// 1d seed follows immediately.
+func TestPlanCycle_FinestTailFirst(t *testing.T) {
+	poller, _, _, _, _ := newCoinalyzeHarness(t, []string{"1d", "4h", "5m"}, nil)
+	plan := poller.planCycle(time.Now(), []string{"BTCUSDT_PERP.A"}, []string{"BTCUSDT_PERP.A"})
+	if len(plan) < 2 {
+		t.Fatalf("plan has %d units", len(plan))
+	}
+	if plan[0].timeframe != "5m" || plan[0].seeding {
+		t.Fatalf("first unit = %s seeding=%v, want the 5m tail", plan[0].timeframe, plan[0].seeding)
+	}
+	if plan[1].timeframe != "1d" || !plan[1].seeding {
+		t.Fatalf("second unit = %s seeding=%v, want the 1d seed", plan[1].timeframe, plan[1].seeding)
+	}
+}
+
+// TestPlanCycle_SeedsBeforeTails pins the deep-pass precedence: a stale-head symbol's seed is
+// one batch per timeframe, and interleaving it with 25 tail batches per timeframe made the hole
+// wait hours. All seeds run right after the finest tail.
+func TestPlanCycle_SeedsBeforeTails(t *testing.T) {
+	poller, _, _, _, _ := newCoinalyzeHarness(t, []string{"1d", "4h", "5m"}, nil)
+	plan := poller.planCycle(time.Now(), []string{"STALE"}, []string{"FRESH"})
+	if len(plan) < 5 {
+		t.Fatalf("plan has %d units", len(plan))
+	}
+	if plan[0].timeframe != "5m" || plan[0].seeding {
+		t.Fatalf("first = %s seeding=%v, want the 5m tail", plan[0].timeframe, plan[0].seeding)
+	}
+	// The seeds (1d, 4h, 5m) follow immediately; no tail may precede them.
+	for i := 1; i <= 3; i++ {
+		if !plan[i].seeding {
+			t.Fatalf("unit %d = %s seeding=false, want a seed before any non-finest tail", i, plan[i].timeframe)
+		}
+	}
+	for i := 4; i < len(plan); i++ {
+		if plan[i].seeding {
+			t.Fatalf("unit %d = %s seeding=true, want all seeds up front", i, plan[i].timeframe)
+		}
+	}
+}
+
+// TestPlanCycle_TailsRunFinestFirst pins the freshness order of the tails: the 5m leads (front),
+// then 15m/30m before the coarser frames. Coarsest-first tails left the 15m at the end of a
+// 4.4h cycle — a 9h lag mid-cycle.
+func TestPlanCycle_TailsRunFinestFirst(t *testing.T) {
+	poller, _, _, _, _ := newCoinalyzeHarness(t, []string{"1d", "4h", "15m"}, nil)
+	plan := poller.planCycle(time.Now(), nil, []string{"FRESH"})
+	if len(plan) < 3 {
+		t.Fatalf("plan has %d units", len(plan))
+	}
+	if plan[0].timeframe != "15m" || plan[0].seeding {
+		t.Fatalf("first = %s seeding=%v, want the 15m tail", plan[0].timeframe, plan[0].seeding)
+	}
+	if plan[1].timeframe != "4h" || plan[2].timeframe != "1d" {
+		t.Fatalf("tail order = %s,%s, want 4h,1d after the finest", plan[1].timeframe, plan[2].timeframe)
+	}
+}

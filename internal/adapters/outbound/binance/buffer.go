@@ -4,21 +4,31 @@ import (
 	"sync"
 	"time"
 
+	"github.com/marxms/go-whale/internal/ingestion/streaming"
 	"github.com/marxms/go-whale/internal/trade"
 )
 
 // TradeBuffer holds trades for a single symbol with cooperative flush.
 type TradeBuffer struct {
-	symbol  string
-	trades  []trade.Trade
-	cap     int
-	mu      sync.Mutex
-	lastAdd time.Time
+	symbol    string
+	trades    []trade.Trade
+	cap       int
+	mu        sync.Mutex
+	lastAdd   time.Time
+	maxLen    int
+	lastDrain time.Time
 }
 
 // NewTradeBuffer creates a new buffer for the given symbol and capacity.
+//
+// Only the first streaming.TradeInitialPrealloc slots are pre-allocated; the slice still
+// grows to capacity on demand.
 func NewTradeBuffer(symbol string, capacity int) *TradeBuffer {
-	return &TradeBuffer{symbol: symbol, cap: capacity, trades: make([]trade.Trade, 0, capacity)}
+	initial := capacity
+	if initial > streaming.TradeInitialPrealloc {
+		initial = streaming.TradeInitialPrealloc
+	}
+	return &TradeBuffer{symbol: symbol, cap: capacity, trades: make([]trade.Trade, 0, initial)}
 }
 
 // Append adds a trade and reports whether THIS trade was DROPPED.
@@ -33,9 +43,7 @@ func NewTradeBuffer(symbol string, capacity int) *TradeBuffer {
 // "we ingested fewer trades" indistinguishable from "a buffer filled once", which is the
 // only discrimination trades_dropped_total exists to provide.
 //
-// Drop BEHAVIOR: at capacity the TRIGGERING (newest) trade is discarded — drop-newest, not
-// a ring buffer. In production the cap is large (default 30000) and the buffer drains every
-// scheduler tick, so a true drop is rare (~299 in 7d).
+// At capacity the newest trade (the triggering one) is discarded, not the oldest.
 func (b *TradeBuffer) Append(trade trade.Trade) (dropped bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -45,6 +53,11 @@ func (b *TradeBuffer) Append(trade trade.Trade) (dropped bool) {
 	}
 
 	b.trades = append(b.trades, trade)
+	// Max fill is the high-water mark since creation, not the current length:
+	// a buffer that burst and drained must keep the evidence of the burst.
+	if len(b.trades) > b.maxLen {
+		b.maxLen = len(b.trades)
+	}
 	b.lastAdd = time.Now()
 	return false
 }
@@ -62,6 +75,9 @@ func (b *TradeBuffer) Flush() []trade.Trade {
 	}
 	out := make([]trade.Trade, len(b.trades))
 	copy(out, b.trades)
+	// The drain clock is set only when trades actually left the buffer. An
+	// empty poll must not refresh the age and hide a stalled drain.
+	b.lastDrain = time.Now()
 
 	// clear BEFORE truncating, and that order is the whole point.
 	//
@@ -92,6 +108,18 @@ func (b *TradeBuffer) TimeSinceLastAdd() time.Duration {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return time.Since(b.lastAdd)
+}
+
+// stats returns the locked snapshot the sampler publishes.
+func (b *TradeBuffer) stats() streaming.BufferStats {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return streaming.BufferStats{
+		Current:   len(b.trades),
+		Max:       b.maxLen,
+		Capacity:  b.cap,
+		LastDrain: b.lastDrain,
+	}
 }
 
 // BufferManager manages per-symbol TradeBuffers.
@@ -129,6 +157,19 @@ func (m *BufferManager) Remove(symbol string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.buffers, symbol)
+}
+
+// GetBufferStats returns the exact snapshot for a symbol. false means the
+// symbol has no buffer in this manager, which the sampler reads as "not
+// measured here" rather than as an empty buffer.
+func (m *BufferManager) GetBufferStats(symbol string) (streaming.BufferStats, bool) {
+	m.mu.RLock()
+	buffer, ok := m.buffers[symbol]
+	m.mu.RUnlock()
+	if !ok {
+		return streaming.BufferStats{}, false
+	}
+	return buffer.stats(), true
 }
 
 // FlushAll returns a map of symbol → trades for all non-empty buffers.

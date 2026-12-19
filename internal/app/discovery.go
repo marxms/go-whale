@@ -74,7 +74,10 @@ func (a *App) runPeriodicDiscovery(exCfg config.ExchangeConfig, interval time.Du
 			for _, sym := range discovered {
 				discoveredSet[market.NormalizeSymbol(sym)] = struct{}{}
 			}
-
+			// The registry must never be wider than the fleet this cycle selected: writes for a
+			// symbol outside it (a historical gap backfill, a seed from a previous generation) were
+			// re-registering themselves and the product showed more assets than max_assets until the
+			// next reconciliation.
 			prefix := exCfg.ID + ":" + string(marketType) + ":"
 			currentSubs := a.manager.ListSubscriptions()
 			currentSet := make(map[string]struct{})
@@ -133,6 +136,11 @@ func (a *App) runPeriodicDiscovery(exCfg config.ExchangeConfig, interval time.Du
 				// PARTIAL-DISCOVERY SAFETY FLOOR: skip ALL removals on a suspicious cycle.
 				if !derankHealthy {
 					return
+				}
+				// The registry must never be narrowed from a truncated response: SetFleet is part
+				// of the removal region, with the normalized market type the writes use.
+				if a.redisStore != nil {
+					a.redisStore.SetFleet(exCfg.ID, marketType.String(), discovered)
 				}
 
 				var derankedSymbols []string
@@ -214,7 +222,7 @@ func (a *App) runPeriodicDiscovery(exCfg config.ExchangeConfig, interval time.Du
 						a.logger().Error("periodic discovery: failed to load markets", "exchange", exCfg.ID, "error", err)
 					} else {
 						a.recordListingFloors(exCfg.ID, string(marketType), newSymbols, mkts)
-						a.recordNonCoinSymbols(exCfg.ID, marketType.String(), mkts)
+						a.recordNonCoinSymbols(exCfg.ID, marketType, mkts)
 						adapter := market.NewAdapter(exchangeID)
 						marketTypeFilter, err := adapter.ToExchange(marketType)
 						if err != nil {
@@ -252,12 +260,7 @@ func (a *App) runPeriodicDiscovery(exCfg config.ExchangeConfig, interval time.Du
 						a.extendKlineFeed(exCfg.ID, string(marketType), subscribed)
 
 						for _, sym := range subscribed {
-							seedResult := recovery.SeedAllTimeframesMultiWithResult(
-								a.streamCtx, a.recoveryMetrics, a.store, restClient, a.restBudget,
-								exCfg.ID, marketType, valid, sym,
-								a.cfg.CandleEngine.BufferSizes,
-								a.tfReg,
-							)
+							seedResult := a.seedDiscoveredSymbol(a.streamCtx, exCfg.ID, marketType, valid, restClient, sym)
 
 							// ROLLBACK IS A VERDICT ABOUT THE SYMBOL, so it may only fire when the
 							// failure was about the symbol. A rate limit is about US: it fails
@@ -354,6 +357,17 @@ func (a *App) runPeriodicGapReconciliation(interval time.Duration) {
 	if a.gapRecovery == nil {
 		return
 	}
+
+	// First pass shortly after startup: a restart can inherit a persisted gap deeper
+	// than one tick, and waiting a full interval before healing it is a choice nobody
+	// made. The delay lets the boot seed and the subscriptions settle first.
+	select {
+	case <-a.streamCtx.Done():
+		return
+	case <-time.After(recovery.BackstopFirstPassDelay):
+	}
+	a.logger().Info("periodic gap reconciliation: first pass")
+	a.reconcileGapsOnce(a.streamCtx, a.gapRecovery, a.consumerLatestTimestamp(), a.manager.ListSubscriptions(), time.Now(), interval)
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -494,4 +508,17 @@ func (a *App) timeframes() []string {
 		return a.tfReg.All()
 	}
 	return a.cfg.CandleEngine.Timeframes
+}
+
+// seedDiscoveredSymbol seeds one newly discovered symbol while keeping it marked as
+// seeding, so the completeness monitor skips its empty buckets until the seed ends.
+func (a *App) seedDiscoveredSymbol(ctx context.Context, exchangeID string, marketType market.MarketType, valid map[string]struct{}, restClient *venue.Client, sym string) *recovery.SeedResult {
+	a.seedTracker.Begin(exchangeID, string(marketType), sym)
+	defer a.seedTracker.End(exchangeID, string(marketType), sym)
+	return recovery.SeedAllTimeframesMultiWithResult(
+		ctx, a.recoveryMetrics, a.store, restClient, a.restBudget,
+		exchangeID, marketType, valid, sym,
+		a.cfg.CandleEngine.BufferSizes,
+		a.tfReg,
+	)
 }

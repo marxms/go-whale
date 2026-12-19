@@ -72,8 +72,13 @@ type Store struct {
 	walPosition func(context.Context) (coldWALPosition, error)
 	// rawSeedRead is a test seam for the physical-row no-op check. Production uses pgPool.
 	rawSeedRead func(context.Context, candle.SeriesKey, time.Time, time.Time, int) ([]string, [][]any, error)
+	// readBackRow is a test seam for the post-WAL write proof. Production uses pgPool.
+	readBackRow func(context.Context, candle.SeriesKey, int64) (candle.Candle, bool, error)
 	// writeBatch is a test seam for the coordinated DAY state machine.
 	writeBatch func(context.Context, map[candle.SeriesKey][]candle.Candle) error
+	// now is a test seam for the reads whose closed-bucket grid depends on the wall clock.
+	// Production leaves it nil and uses time.Now.
+	now func() time.Time
 	// priors is the source of truth about what a durable row already carries. Nil in
 	// production, where it is the store itself. See derivativesPriorSource.
 	priors    derivativesPriorSource
@@ -93,6 +98,13 @@ type Store struct {
 
 	mu        sync.RWMutex
 	lastFlush time.Time
+	// lastObservedWAL keeps the newest successful wal_tables() observation so a DAY fence log
+	// can show how far apply got without issuing I/O after the deadline already expired.
+	walPosMu         sync.Mutex
+	walObserved      bool
+	lastWALWriter    int64
+	lastWALSequencer int64
+	lastWALObserved  time.Time
 
 	rowsWritten atomic.Int64
 	errCount    atomic.Int64
@@ -293,17 +305,35 @@ func flattenSorted(groups map[candle.SeriesKey][]candle.Candle) []ilpRow {
 	return rows
 }
 
+// coldAmbiguousApplyBudget bounds the wait after a Flush error whose commit the WAL
+// sequencer already accepted. The commit is in the WAL; only its application is pending,
+// normally milliseconds. The tier must not trade a permanent stall for a longer one, so
+// expiry is classified as uncertain and the DAY leaves the retry path.
+const coldAmbiguousApplyBudget = 5 * time.Second
+
 // writeBatchesOnce adds every candle of the sweep to the ILP buffer in timestamp order and
 // flushes once. ILP has no NULL: taker_buy_volume is written as 0 when CVD is unavailable, and
 // readers treat it as absent, not as a genuine zero.
 func (q *Store) writeBatchesOnce(ctx context.Context, groups map[candle.SeriesKey][]candle.Candle) error {
 	// The lock covers build and flush: the sender's buffer accumulates rows between calls.
 	q.ilpMu.Lock()
-	defer q.ilpMu.Unlock()
+	locked := true
+	// The ambiguity wait must run with the sender released, so the unlock is explicit on
+	// that path instead of deferred unconditionally.
+	defer func() {
+		if locked {
+			q.ilpMu.Unlock()
+		}
+	}()
 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// S0 is the candle table's sequencer position BEFORE this batch exists. A Flush error
+	// cannot be interpreted without it: "sent but ACK lost" and "never sent" are the same
+	// error, and only the WAL distinguishes them. A metadata failure is non-fatal: the
+	// batch is still sent, and a later flush error falls back to the uncertain class.
+	baseline, baselineKnown := q.captureFlushBaseline(ctx)
 	var rowErrors int
 	rows := flattenSorted(groups)
 	total := len(rows)
@@ -355,22 +385,149 @@ func (q *Store) writeBatchesOnce(ctx context.Context, groups map[candle.SeriesKe
 		}
 		return err
 	}
-	// auto_flush=off makes this the only transmission point for this DAY.
-	// An HTTP ACK acknowledges ingestion, not persisted WAL application.
-	if err := q.ilpSender.Flush(ctx); err != nil {
+	// A row QuestDB rejected is a bucket this DAY does not contain. Sending the rest and
+	// acknowledging would count the hole as flushed, and neither the quarantine nor the REST
+	// repair would ever see it. Discard the unsent prefix under ilpMu and let the DAY leave the
+	// retry path: only the REST repair can reconstruct a batch that is not whole.
+	if rowErrors > 0 {
 		q.errCount.Add(1)
-		return &candle.ColdWriteUncertainError{Err: fmt.Errorf("questdb flush: %w", err)}
+		rejected := fmt.Errorf("questdb batch: %d of %d rows rejected by ILP; a partial DAY cannot be acknowledged", rowErrors, total)
+		if resetErr := q.reconnectILPLocked(ctx); resetErr != nil {
+			rejected = fmt.Errorf("%w; sender reset: %w", rejected, resetErr)
+		}
+		return &candle.ColdWriteUncertainError{Err: rejected}
+	}
+	if total == 0 {
+		return nil
 	}
 
-	written := int64(total - rowErrors)
+	// auto_flush=off makes this the only transmission point for this DAY.
+	// An HTTP ACK acknowledges ingestion, not persisted WAL application. The last row of the
+	// stable timestamp order is the batch's highest bucket and its final revision, so it is the
+	// row a later read must find to prove this batch was the one applied.
+	proof := rows[total-1]
+	written := int64(total)
+	if err := q.ilpSender.Flush(ctx); err != nil {
+		q.errCount.Add(1)
+		// Release the sender BEFORE asking the WAL: the apply wait must not block the
+		// next DAY nor the derivatives writer.
+		q.ilpMu.Unlock()
+		locked = false
+		return q.resolveFlushError(ctx, baseline, baselineKnown, written, proof, err)
+	}
+
+	q.recordFlush(written)
+	return nil
+}
+
+// captureFlushBaseline reads the candle table's sequencer position before a batch is
+// assembled. A read failure only disables the cheaper reading of a later flush error.
+func (q *Store) captureFlushBaseline(ctx context.Context) (int64, bool) {
+	position, err := q.readColdWALPosition(ctx)
+	if err != nil {
+		logger.OrDiscard(q.log).Warn("questdb flush baseline unavailable; a later flush error stays uncertain",
+			"table", q.tableName, "error", err)
+		return 0, false
+	}
+	return position.sequencer, true
+}
+
+// resolveFlushError decides whether a failed flush sequenced its commit. The caller must
+// not hold ilpMu: this waits on the database, not on the sender.
+//
+//   - sequencer did not move: nothing entered the WAL, so an ordinary error keeps the SAME
+//     DAY retryable and no snapshot is lost.
+//   - sequencer moved: the commit is in the WAL. Wait for the writer to apply it and confirm
+//     WITHOUT a second send; DEDUP cannot protect an old replay from a newer revision. The
+//     sequencer ALSO moves when another writer (seed, migration) commits, so the position is
+//     not proof: the batch's highest-timestamp row is read back and must carry the same
+//     close/volume. Without that read the ACK would rest on a commit that may not be ours.
+//   - the wait expires, the row is absent, or metadata is unavailable: the outcome is genuinely
+//     unknown, so the DAY is classified uncertain and quarantined instead of stalling the tier.
+func (q *Store) resolveFlushError(ctx context.Context, baseline int64, baselineKnown bool, written int64, proof ilpRow, flushErr error) error {
+	if !baselineKnown {
+		return &candle.ColdWriteUncertainError{Err: fmt.Errorf("questdb flush: %w", flushErr)}
+	}
+	// The flush error may be the turn's context expiring. Verification needs its own bounded
+	// context: reusing an expired one would turn a sequenced/applied commit into a false
+	// uncertainty and quarantine a committed DAY without ever reading the WAL.
+	verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), coldAmbiguousApplyBudget)
+	defer cancel()
+	position, err := q.readColdWALPosition(verifyCtx)
+	if err != nil {
+		return &candle.ColdWriteUncertainError{Err: fmt.Errorf(
+			"questdb flush: %w; WAL position after the failed flush: %w", flushErr, err)}
+	}
+	if position.sequencer <= baseline {
+		return fmt.Errorf("questdb flush: %w", flushErr)
+	}
+	if err := q.WaitApplied(verifyCtx, position.sequencer); err != nil {
+		return &candle.ColdWriteUncertainError{Err: fmt.Errorf(
+			"questdb flush: %w; commit sequenced at %d was not applied: %w", flushErr, position.sequencer, err)}
+	}
+	if err := q.proveAppliedRow(verifyCtx, proof); err != nil {
+		return &candle.ColdWriteUncertainError{Err: fmt.Errorf(
+			"questdb flush: %w; commit sequenced at %d could not be proven applied: %w", flushErr, position.sequencer, err)}
+	}
+	q.recordFlush(written)
+	return nil
+}
+
+// proveAppliedRow is the read-after-apply proof the sequencer cannot give. It compares only
+// the values an ILP row owns unambiguously: the highest timestamp of the batch, its close and
+// its volume. A row that is absent, or that carries a newer revision from another writer, does
+// not prove THIS batch committed, so the outcome stays uncertain.
+func (q *Store) proveAppliedRow(ctx context.Context, row ilpRow) error {
+	got, found, err := q.readBackColdRow(ctx, row.key, row.candle.Timestamp)
+	if err != nil {
+		return fmt.Errorf("read back %s ts=%d: %w", row.key, row.candle.Timestamp, err)
+	}
+	if !found {
+		return fmt.Errorf("row %s ts=%d is absent after the WAL target applied", row.key, row.candle.Timestamp)
+	}
+	if got.Close != row.candle.Close || got.Volume != row.candle.Volume {
+		return fmt.Errorf("row %s ts=%d holds close=%v volume=%v, want close=%v volume=%v",
+			row.key, row.candle.Timestamp, got.Close, got.Volume, row.candle.Close, row.candle.Volume)
+	}
+	return nil
+}
+
+// readBackColdRow reads one exact bucket. The timestamp is a literal so QuestDB prunes
+// partitions, matching the read path; symbol predicates stay bound parameters.
+func (q *Store) readBackColdRow(ctx context.Context, key candle.SeriesKey, tsMs int64) (candle.Candle, bool, error) {
+	if q.readBackRow != nil {
+		return q.readBackRow(ctx, key, tsMs)
+	}
+	if q.pgPool == nil {
+		return candle.Candle{}, false, fmt.Errorf("questdb cold read-back: no connection")
+	}
+	query := "SELECT timestamp, close, volume FROM " + q.tableName +
+		" WHERE exchange = $1 AND market_type = $2 AND symbol = $3 AND timeframe = $4" +
+		" AND timestamp = " + timestampLiteral(time.UnixMilli(tsMs)) +
+		" LIMIT 1"
+	var ts time.Time
+	var closePrice, volume float64
+	err := q.pgPool.QueryRow(ctx, query,
+		key.Scope.Exchange.String(), key.Scope.MarketType.String(),
+		key.Scope.Symbol.String(), key.Timeframe.String()).Scan(&ts, &closePrice, &volume)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return candle.Candle{}, false, nil
+	}
+	if err != nil {
+		return candle.Candle{}, false, fmt.Errorf("questdb cold read-back: %w", err)
+	}
+	return candle.Candle{Timestamp: ts.UnixMilli(), Close: closePrice, Volume: volume}, true, nil
+}
+
+// recordFlush publishes a confirmed transmission, whether it took the ACK path or the
+// WAL-sequenced path.
+func (q *Store) recordFlush(written int64) {
 	if written > 0 {
 		q.rowsWritten.Add(written)
 	}
 	q.mu.Lock()
 	q.lastFlush = time.Now()
 	q.mu.Unlock()
-
-	return nil
 }
 
 // requiredDedupKeys are the UPSERT keys the cold store depends on for idempotent
@@ -779,11 +936,60 @@ func (q *Store) OldestTimestampsByScope(ctx context.Context, exchange, marketTyp
 	return out, nil
 }
 
+func (q *Store) nowTime() time.Time {
+	if q.now != nil {
+		return q.now()
+	}
+	return time.Now()
+}
+
+// lastClosedBucketMs is the start of the latest CLOSED bucket on the same bucket grid the
+// candle engine writes. Epoch-modulo alignment is Thursday-based and misclassifies 1w (Monday
+// 00:00 UTC) by 72h; candle.BucketTimestamp carries the venue's grid.
+func lastClosedBucketMs(nowMs int64, timeframe string, tfMs int64) int64 {
+	if tfMs <= 0 {
+		return 0
+	}
+	if current := candle.BucketTimestamp(nowMs, timeframe); current > 0 {
+		return current - tfMs
+	}
+	return nowMs - nowMs%tfMs - tfMs
+}
+
+// coldCompletenessTailSettle defers the most recently closed bucket until the cold writer's
+// asynchronous flush can land it; otherwise a scan right after a boundary reports the
+// in-flight bucket as a gap.
+const coldCompletenessTailSettle = 3 * time.Minute
+
+// settledLastClosedBucketMs returns the newest bucket that closed at least
+// coldCompletenessTailSettle ago, stepping back as many buckets as the timeframe needs.
+func settledLastClosedBucketMs(nowMs int64, timeframe string, tfMs int64) int64 {
+	last := lastClosedBucketMs(nowMs, timeframe, tfMs)
+	if last <= 0 || tfMs <= 0 {
+		return last
+	}
+	settleMs := coldCompletenessTailSettle.Milliseconds()
+	for nowMs-(last+tfMs) < settleMs && last-tfMs > 0 {
+		last -= tfMs
+	}
+	return last
+}
+
 // ScanScopeCompleteness measures cold-tier completeness for one scope in a single grouped
 // query: missing = expected buckets between each symbol's MIN and MAX minus rows present, so a
 // dropped bottom partition never reports a phantom gap. It also reports how many symbols
 // answered, since a symbol answering with nothing is invisible to an interior-gap measurement.
-func (q *Store) ScanScopeCompleteness(ctx context.Context, exchange, marketType, timeframe string) (candle.ScopeCompleteness, error) {
+//
+// The window extends past MAX to the last CLOSED bucket (now - timeframe). Without the tail the
+// measurement lies exactly when it matters: a frozen writer stops MAX and COUNT together, so
+// MIN..MAX always looks complete while every bucket after the freeze is absent.
+//
+// Premise: an ACTIVE symbol with a row inside the lookback is expected to keep closing
+// buckets. activeSymbols is optional (nil disables the filter): when supplied, a symbol the
+// exchange delisted no longer counts its TAIL, because nothing is expected to close there.
+// It still counts INTERIOR gaps — those are real holes worth repairing — and a symbol with no
+// row at all still contributes nothing.
+func (q *Store) ScanScopeCompleteness(ctx context.Context, exchange, marketType, timeframe string, activeSymbols map[string]struct{}) (candle.ScopeCompleteness, error) {
 	var out candle.ScopeCompleteness
 
 	tfMs, ok := candle.ParseTimeframeMs(timeframe)
@@ -793,10 +999,11 @@ func (q *Store) ScanScopeCompleteness(ctx context.Context, exchange, marketType,
 		return out, fmt.Errorf("unrecognized timeframe %q", timeframe)
 	}
 
+	now := q.nowTime()
 	// Bounded to a recent window: the unbounded form scanned every partition and never
 	// converged, since a deranked symbol kept reporting a permanent hole. The lower bound is a
 	// literal for the same partition-pruning reason as the cold read; this scan runs on a timer.
-	from := time.Now().Add(-candle.CompletenessLookbackFor(timeframe))
+	from := now.Add(-candle.CompletenessLookbackFor(timeframe))
 
 	query := completenessQuery(q.tableName, from)
 
@@ -806,6 +1013,11 @@ func (q *Store) ScanScopeCompleteness(ctx context.Context, exchange, marketType,
 		return candle.ScopeCompleteness{}, fmt.Errorf("questdb completeness scan: %w", err)
 	}
 	defer rows.Close()
+
+	// The current bucket is still open; the one before it is the last bucket that must exist,
+	// unless it closed so recently that its cold flush may still be in flight.
+	nowMs := now.UnixMilli()
+	lastClosedMs := settledLastClosedBucketMs(nowMs, timeframe, tfMs)
 
 	for rows.Next() {
 		var sym string
@@ -819,16 +1031,118 @@ func (q *Store) ScanScopeCompleteness(ctx context.Context, exchange, marketType,
 			continue
 		}
 		out.SymbolsPresent++
-		missing := candle.ExpectedBuckets(minT.UnixMilli(), maxT.UnixMilli(), tfMs) - count
+		tailExpected := true
+		if activeSymbols != nil {
+			_, tailExpected = activeSymbols[sym]
+		}
+		missing := symbolMissingBuckets(minT.UnixMilli(), maxT.UnixMilli(), count, lastClosedMs, tfMs, tailExpected)
 		if missing > 0 {
 			out.MissingBuckets += missing
 			out.SymbolsWithGaps++
+			out.GapSymbols = append(out.GapSymbols, sym)
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return candle.ScopeCompleteness{}, fmt.Errorf("questdb completeness rows: %w", err)
 	}
 	return out, nil
+}
+
+// ScanGapBuckets names EVERY closed bucket the durable tier is missing in [from, now].
+// Interior gaps are returned for every symbol with rows in the window; the TAIL is returned
+// only for symbols in activeSymbols when the set is supplied (a delisted symbol is not expected
+// to keep closing buckets, and letting its tail expand would consume the output cap ahead of
+// active repairs). ONE window-function query returns both; the recovery repairs those exact
+// buckets instead of re-fetching a whole window per symbol.
+func (q *Store) ScanGapBuckets(ctx context.Context, exchange, marketType, timeframe string, from time.Time, activeSymbols map[string]struct{}) ([]candle.GapBucket, error) {
+	tfMs, ok := candle.ParseTimeframeMs(timeframe)
+	if !ok || tfMs <= 0 {
+		return nil, fmt.Errorf("unrecognized timeframe %q", timeframe)
+	}
+	nowMs := q.nowTime().UnixMilli()
+	lastClosedMs := settledLastClosedBucketMs(nowMs, timeframe, tfMs)
+	tfMicros := tfMs * 1000
+	// `lead` over the cast is the only shape QuestDB accepts: the window function needs a
+	// numeric argument, and the cast yields microseconds. is_tail distinguishes the exact
+	// interior intervals from the tail so inactive symbols keep only their real interior holes.
+	query := fmt.Sprintf(`select symbol, gap_from, next_ts, is_tail from (`+
+		`select symbol, cast(timestamp as long) as gap_from, `+
+		`lead(cast(timestamp as long), 1) over (partition by symbol order by timestamp) as next_ts, `+
+		`cast(0 as long) as is_tail `+
+		`from %s where exchange=$1 and market_type=$2 and timeframe=$3 and timestamp >= $4`+
+		`) where next_ts - gap_from > %d `+
+		`union all `+
+		`select symbol, cast(max(timestamp) as long) as gap_from, %d as next_ts, cast(1 as long) as is_tail `+
+		`from %s where exchange=$1 and market_type=$2 and timeframe=$3 and timestamp >= $4 `+
+		`group by symbol`, q.tableName, tfMicros, (lastClosedMs+tfMs)*1000, q.tableName)
+	rows, err := q.pgPool.Query(ctx, query, exchange, marketType, timeframe, from)
+	if err != nil {
+		q.errCount.Add(1)
+		return nil, fmt.Errorf("questdb gap bucket scan: %w", err)
+	}
+	defer rows.Close()
+
+	const maxScanGapBuckets = 4096
+	type gapInterval struct {
+		symbol          string
+		gapFrom, nextTs int64
+		active          bool
+	}
+	intervals := make([]gapInterval, 0, 256)
+	for rows.Next() {
+		var sym string
+		var gapFrom, nextTs, isTail int64
+		if err := rows.Scan(&sym, &gapFrom, &nextTs, &isTail); err != nil {
+			return nil, fmt.Errorf("questdb gap bucket scan row: %w", err)
+		}
+		// Filter before expansion so an inactive tail spanning thousands of buckets cannot
+		// consume maxScanGapBuckets and starve active interior repairs.
+		isActive := true
+		if activeSymbols != nil {
+			_, isActive = activeSymbols[sym]
+			if isTail != 0 && !isActive {
+				continue
+			}
+		}
+		intervals = append(intervals, gapInterval{symbol: sym, gapFrom: gapFrom, nextTs: nextTs, active: isActive})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("questdb gap bucket rows: %w", err)
+	}
+	// Active rows expand before inactive ones regardless of UNION ALL order, and newer
+	// intervals first, so a large inactive interior block cannot take the cap ahead of the
+	// active visible edge.
+	sort.SliceStable(intervals, func(i, j int) bool {
+		if intervals[i].active != intervals[j].active {
+			return intervals[i].active
+		}
+		return intervals[i].nextTs > intervals[j].nextTs
+	})
+	out := make([]candle.GapBucket, 0, 256)
+	for _, iv := range intervals {
+		for t := iv.gapFrom/1000 + tfMs; t < iv.nextTs/1000 && len(out) < maxScanGapBuckets; t += tfMs {
+			out = append(out, candle.GapBucket{Symbol: iv.symbol, Timestamp: t})
+		}
+	}
+	// Newest first: a bounded repair pass must close the visible edge before old history.
+	sort.Slice(out, func(i, j int) bool { return out[i].Timestamp > out[j].Timestamp })
+	return out, nil
+}
+
+// symbolMissingBuckets counts the buckets a series should have and does not. Interior gaps are
+// measured over the symbol's own MIN..MAX; the TAIL is measured from MAX to the last closed
+// bucket, so a stopped writer cannot look complete. tailExpected is false for a symbol that is
+// no longer subscribed: its tail is not due, and counting it reported a permanent hole for a
+// series the tier is correct to stop writing. Interior gaps remain unconditional.
+func symbolMissingBuckets(minMs, maxMs, count, lastClosedMs, tfMs int64, tailExpected bool) int64 {
+	missing := candle.ExpectedBuckets(minMs, maxMs, tfMs) - count
+	if tailExpected && lastClosedMs > maxMs {
+		// Whole buckets strictly after MAX. The epoch grid matches the candle timestamps for
+		// every intraday and 1d timeframe; a coarser grid can only floor the remainder to zero,
+		// never invent a bucket.
+		missing += (lastClosedMs - maxMs) / tfMs
+	}
+	return missing
 }
 
 // Close flushes the ILP sender and closes the pgx pool.
@@ -990,7 +1304,28 @@ func (q *Store) readColdWALPosition(ctx context.Context) (coldWALPosition, error
 	if position.suspended {
 		return position, fmt.Errorf("questdb WAL table %s suspended", q.tableName)
 	}
+	q.walPosMu.Lock()
+	q.walObserved = true
+	q.lastWALWriter = position.writer
+	q.lastWALSequencer = position.sequencer
+	q.lastWALObserved = time.Now()
+	q.walPosMu.Unlock()
 	return position, nil
+}
+
+// LastColdWALPosition reports the newest WAL position observed by this store and its age. It
+// is safe to call on a failed turn after the context expired because it performs no I/O.
+func (q *Store) LastColdWALPosition() (writer, sequencer int64, ageMs int64, ok bool) {
+	q.walPosMu.Lock()
+	defer q.walPosMu.Unlock()
+	if !q.walObserved {
+		return 0, 0, 0, false
+	}
+	age := time.Since(q.lastWALObserved).Milliseconds()
+	if age < 0 {
+		age = 0
+	}
+	return q.lastWALWriter, q.lastWALSequencer, age, true
 }
 
 // CaptureApplyTarget returns the WAL sequencer position to wait for.

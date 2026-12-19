@@ -139,10 +139,19 @@ func TestNew_DefinesTheWholeMetricInventory(t *testing.T) {
 		"gowhale_binancesdk_last_message_age_seconds", "gowhale_binancesdk_partition_stale_fraction",
 		"gowhale_binancesdk_health_state", "gowhale_binancesdk_messages_in_total",
 		"gowhale_binancesdk_trades_dropped_total", "gowhale_binancesdk_trades_ingested_total",
+		"gowhale_stream_trades_dropped_classified_total",
 		"gowhale_binancesdk_reconnect_signals_dropped_total", "gowhale_binancesdk_resubscribe_incomplete_total",
 		"gowhale_binancesdk_resubscribe_unverified_total", "gowhale_binancesdk_dynamic_subscribe_deferred_total",
 		"gowhale_binancesdk_starvation_suppressed_reconnect_total",
+		"gowhale_binancesdk_edge_banned_total",
+		"gowhale_binancesdk_pong_errors_total",
 		"kline_feed_frames_total", "kline_feed_frames_rejected_total", "kline_feed_symbols_attached",
+		"kline_handler_duration_seconds", "kline_pong_rtt_seconds", "kline_pong_processing_delay_seconds",
+		"kline_ping_outstanding", "kline_partition_restart_total", "kline_partition_redial_failure_total",
+		"kline_membership_subscribed", "kline_membership_attached", "kline_membership_muted",
+		"kline_membership_muted_attached", "kline_membership_monitored", "kline_membership_partition_slot_sum",
+		"kline_membership_symbols_without_producer", "kline_membership_symbols_with_multiple_producers",
+		"kline_membership_attached_not_subscribed", "kline_membership_subscribed_not_attached",
 		// realtime
 		"realtime_publish_dropped_total",
 		// coverage
@@ -151,17 +160,19 @@ func TestNew_DefinesTheWholeMetricInventory(t *testing.T) {
 		"gowhale_derivatives_long_short_share_sum_violation_total",
 		"gowhale_derivatives_cold_degraded_rows_total",
 		"cold_pipeline_blocked", "cold_pipeline_pending_rows", "cold_seed_noop_rows_total",
-		"cold_last_flush_age_seconds",
+		"cold_last_flush_age_seconds", "cold_day_fence_total", "cold_day_attempts_total",
 		"gowhale_derivatives_series_non_finite_discarded_total",
 		// candle engine
 		"candle_warm_seed_total", "candle_delta_inside_horizon_total", "engine_applied_delta_volume_total",
 		"cold_missing_buckets", "cold_symbols_with_gaps", "cold_symbols_expected", "cold_symbols_absent",
+		"cold_seed_inflight_skipped_total",
 		"gowhale_derivatives_durable_rows", "gowhale_derivatives_durable_missing_buckets",
 		"gowhale_derivatives_durable_column_covered", "gowhale_derivatives_durable_timeframe_covered",
 		"gowhale_derivatives_durable_incoherent_funding_rows", "gowhale_derivatives_durable_dimensions_measured",
 		"candle_seed_ancestor_revisions_unconfirmed_total", "candle_late_update_total",
 		"candle_seed_merge_total", "candle_seed_ancestor_unadmitted_evicted_series_total",
 		"candle_seed_ancestor_outside_cold_retention_total", "cold_append_aborted_total",
+		"candle_sanity_violation_total", "kline_open_bucket_marked_incomplete_total", "gap_mark_cleared_total",
 		// derivatives collector
 		"gowhale_derivatives_feed_available", "gowhale_derivatives_feed_request_total",
 		"gowhale_derivatives_collected_points", "gowhale_derivatives_collected_span_seconds",
@@ -177,6 +188,11 @@ func TestNew_DefinesTheWholeMetricInventory(t *testing.T) {
 		// ingestion
 		"trades_discarded_total", "trades_missing_total", "trades_missing_tail_total",
 		"stream_admitted_volume_total",
+		"gowhale_stream_trades_buffer_fill", "gowhale_stream_trades_buffer_max_fill",
+		"gowhale_stream_trades_buffer_capacity",
+		"gowhale_stream_trades_buffer_last_drain_age_seconds",
+		"gowhale_stream_worker_busy_seconds_total", "gowhale_stream_worker_queue_depth",
+		"gowhale_stream_worker_in_flight",
 		// netdiag
 		"gowhale_netdiag_reconnect_scope_total",
 		// recovery
@@ -185,6 +201,8 @@ func TestNew_DefinesTheWholeMetricInventory(t *testing.T) {
 		"gaprecovery_no_progress_total", "gaprecovery_suspended_symbols",
 		"gaprecovery_rest_budget_deferred_total", "gap_recovery_targeted_repair_total",
 		"gowhale_seed_open_bucket_snapshot_lag_ms",
+		"gap_recovery_targeted_validation_total", "gap_recovery_terminal_total",
+		"derivatives_series_unavailable_total",
 		// app
 		"gowhale_coinalyze_cycle_duration_seconds", "gowhale_coinalyze_cycle_overrun_total",
 		"candle_boot_bucket_settle_total", "candle_gapped_bucket_repair_total",
@@ -201,8 +219,8 @@ func TestNew_DefinesTheWholeMetricInventory(t *testing.T) {
 			t.Errorf("%s is missing from the exposition — the metric was renamed, dropped or never registered", name)
 		}
 	}
-	if len(expected) != 90 {
-		t.Fatalf("inventory has %d names, want the 90 definitions T44 moved", len(expected))
+	if len(expected) != 125 {
+		t.Fatalf("inventory has %d names, want the 125 baseline definitions plus telemetry additions", len(expected))
 	}
 	// The histogram bucket boundaries are part of the wire contract.
 	assertBuckets(t, reg, "gowhale_coinalyze_cycle_duration_seconds", []float64{30, 60, 120, 240, 480, 960, 1920, 3840, 7680, 15360})

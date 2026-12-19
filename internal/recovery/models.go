@@ -45,6 +45,33 @@ type RecoveryJob struct {
 	// Intent that changes which code path runs has to be stated, not deduced from a coincidence
 	// of timestamps that a different caller can reproduce by accident.
 	TargetedBucket int64
+
+	// BoundedWindow makes the fetch END at ReconnectTime instead of running to NOW. It is the
+	// completeness repair's intent: the gap window is named by measurement, and re-reading the
+	// present tail on every retry is what kept a multi-day block from ever being reached.
+	// Explicit for the same reason as TargetedBucket: an ordinary reconnect also carries a
+	// window, and inferring "bounded" from it changed the ForceBackfill path silently.
+	BoundedWindow bool
+
+	// Confirmation marks the SECOND, independent REST read of a bucket whose first repair left it
+	// marked incomplete. Its request must start after the first response arrived, so it always
+	// carries a settle delay. It is bounded to one per marked bucket per episode and is NEVER
+	// retried: a retry would be a third independent request, which both breaks the bound and
+	// turns a genuine mismatch into an endless series of reads.
+	Confirmation bool
+
+	// Priority marks PROOF/OPERATOR work — targeted repairs, confirmations and reproofs — for the
+	// recovery token bucket's reserved burst. Bulk batch windows are not priority: during a
+	// saturated boot sweep they may be deferred while the reserved fraction still admits the
+	// repair that clears an operator's stuck bucket.
+	Priority bool
+
+	// LastFailureCause carries the structured reason a repair last failed. It rides the retry
+	// round-trip so the projection can name why a cell is IN_REPAIR.
+	LastFailureCause string
+	// LastAttemptAt is when the prior failed attempt was recorded; carried through re-enqueue
+	// and delayed lanes so a waiting retried repair keeps its last-attempt timestamp.
+	LastAttemptAt time.Time
 }
 
 // BackfillRetryJob represents a deferred retry entry.
@@ -71,6 +98,16 @@ type BackfillRetryJob struct {
 	// twelve.
 	TargetedTimeframe string
 	TargetedBucket    int64
+	BoundedWindow     bool
+
+	// Priority carries the reserved-burst flag across the retry round-trip, so a targeted repair
+	// that failed for real keeps its budget protection; a bulk retry stays non-priority.
+	Priority bool
+
+	// LastAttemptAt is when this retry was scheduled (the failure instant), retained for the
+	// read-only recovery projection. LastFailureCause names the closed validation reason.
+	LastAttemptAt    time.Time
+	LastFailureCause string
 }
 
 // recoveryWindow preserves an admitted lower bound without making it targeted.

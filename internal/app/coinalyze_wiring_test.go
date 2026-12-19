@@ -55,19 +55,21 @@ func TestDurableCoverageIsDerivedFromTheRegistryAndNotFromALiteral(t *testing.T)
 			// only the weekly does not, and it is by derivation that it stays out.
 			name:     "production registry",
 			registry: productionTimeframeRegistry(),
-			want:     []string{"5m", "15m", "30m", "1h", "2h", "4h", "1d"},
+			want:     []string{"1d", "4h", "2h", "1h", "30m", "15m", "5m"},
 		},
 		{
 			// A SMALLER REGISTRY PRODUCES A SMALLER COVERAGE. A literal would return the seven here
 			// too, and that is how it dies.
 			name:     "reduced registry",
 			registry: []string{"5m", "1h"},
-			want:     []string{"5m", "1h"},
+			want:     []string{"1h", "5m"},
 		},
 		{
-			// AND THE ORDER IS THE REGISTRY'S, not one invented here.
-			name:     "the registry order is preserved",
-			registry: []string{"1d", "1w", "5m"},
+			// THE ORDER IS COARSEST FIRST, and it is load-bearing: the collection cycle
+			// seeds one timeframe at a time and 1d last kept the analyzer's daily watermark
+			// behind for the whole cycle. The registry still decides the SET.
+			name:     "coarsest first regardless of registry order",
+			registry: []string{"5m", "1d", "1w"},
 			want:     []string{"1d", "5m"},
 		},
 		{

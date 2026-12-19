@@ -126,3 +126,34 @@ func TestLedgerAssignClampsPartitionID(t *testing.T) {
 		t.Fatalf("partition id = %d, want %d", got, int32(math.MinInt32))
 	}
 }
+
+// A quiet symbol (TradFi: trades only inside the venue's own trading session) must leave
+// the partition staleness denominator, while staying in the partition's membership so it
+// is still re-dialed and gap-recovered like any other symbol.
+func TestPartitionStalenessExcludesQuietSymbols(t *testing.T) {
+	l := New()
+	const now, threshold = 100_000, 30_000
+	for _, s := range []string{"DEAD1", "DEAD2"} {
+		l.Assign(s, 0)
+		l.Stamp(s, now-60_000)
+	}
+	for _, s := range []string{"LIVE1", "LIVE2", "LIVE3", "LIVE4", "LIVE5", "LIVE6"} {
+		l.Assign(s, 0)
+		l.Stamp(s, now-1_000)
+	}
+	for _, s := range []string{"AAPL/USDT", "AMAT/USDT", "AAOI/USDT"} {
+		l.Assign(s, 0)
+		l.MarkQuiet(s) // silent: a closed equity market must not read as a dead socket
+	}
+
+	p0 := l.PartitionStaleness(now, threshold)[0]
+	if p0.Total != 8 || p0.Stale != 2 {
+		t.Fatalf("partition 0 = %+v, want Total=8 Stale=2 (quiet symbols excluded)", p0)
+	}
+	if got := len(l.SymbolsForPartition(0)); got != 11 {
+		t.Fatalf("SymbolsForPartition = %d, want 11: quiet symbols stay re-dialable", got)
+	}
+	if !l.IsQuiet("AAPL/USDT") || l.IsQuiet("LIVE1") {
+		t.Fatalf("IsQuiet = AAPL:%v LIVE1:%v, want true/false", l.IsQuiet("AAPL/USDT"), l.IsQuiet("LIVE1"))
+	}
+}

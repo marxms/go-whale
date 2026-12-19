@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"math/rand"
 	"sync"
@@ -29,6 +30,28 @@ type klineFeed interface {
 }
 
 type klineFeedFactory func(context.Context, string, string, string, func(string, candle.Candle)) klineFeed
+
+// klineFeedHolder wraps the interface in a fixed concrete type for atomic.Value: tests store
+// different feed implementations, and atomic.Value requires one concrete type per Value.
+type klineFeedHolder struct{ feed klineFeed }
+
+// publishKlineSnapshotLocked publishes the probe state. Callers hold klineMu.
+func (a *App) publishKlineSnapshotLocked() {
+	a.klineFeedSnap.Store(klineFeedHolder{feed: a.klineFeed})
+	a.klineScopeSnap.Store(a.klineScope)
+}
+
+// klineHealthState returns the feed and scope WITHOUT ever blocking on klineMu. If the lock is
+// momentarily held (the normal case), the last published snapshot is used.
+func (a *App) klineHealthState() (feed klineFeed, scope string) {
+	if a.klineMu.TryLock() {
+		defer a.klineMu.Unlock()
+		return a.klineFeed, a.klineScope
+	}
+	holder, _ := a.klineFeedSnap.Load().(klineFeedHolder)
+	scope, _ = a.klineScopeSnap.Load().(string)
+	return holder.feed, scope
+}
 
 type klineGapHeads map[engine.CompositeKey]int64
 
@@ -140,6 +163,8 @@ func (a *App) startKlineFeed(ctx context.Context, exchangeID, marketType string,
 	a.klineFeed = feed
 	a.klineScope = exchangeID + ":" + marketType
 	a.klineSymbols = appendMissing(nil, symbols)
+	a.klinePartitionEpisodes = nil
+	a.publishKlineSnapshotLocked()
 	a.candleEngine.RegisterDerivedScope(exchangeID, marketType, binancesdk.KlineFeedInterval)
 	a.klineMu.Unlock()
 	a.startKlineWatchdog(ctx, exchangeID, marketType)
@@ -157,31 +182,90 @@ func (a *App) startKlineFeed(ctx context.Context, exchangeID, marketType string,
 //
 // The aggTrade path carries exactly this, and for exactly this reason: the SDK's own reconnect is
 // insufficient.
-// declareVenueOwnership hands every timeframe of the scope to the venue's kline
-// feed and retires the tape's admitted/applied pair. Every derived timeframe is
-// included: the fold produces 15m through 1w from the 5m feed, so leaving any of
-// them to the tape would restore the two-writer topology this design removed.
-// noteKlineHealthy starts, or advances, the stability window that clears the
-// reconnect failure count. A feed that delivered one frame and died must not
-// reset the count on the same tick it failed.
-func (a *App) noteKlineHealthy() {
-	now := time.Now()
-	if a.klineHealthySince.IsZero() {
-		a.klineHealthySince = now
-		return
-	}
-	if a.klineBackoffPolicy().Stable(now.Sub(a.klineHealthySince)) {
-		a.klineFailures = 0
-	}
+// klinePartitionEpisode is one partition's redial cadence. The key is the partition identity that
+// RestartPartition preserves across a redial, so a failed attempt continues the SAME episode
+// instead of looking like a fresh one. There is deliberately no process-wide counter or latch:
+// one partition's failures must never consume another's budget or stop the watchdog.
+type klinePartitionEpisode struct {
+	attempts    int
+	nextAttempt time.Time
+	// framesAt is the partition's delivered-frame count at the episode's baseline: when the
+	// episode started, or when the first frame after a redial arrived. Growth beyond it starts
+	// (and then confirms) the sustained-delivery proof window.
+	framesAt int64
+	// provenAt is when the first frame after a redial arrived. The episode survives until the
+	// partition has ALSO stayed delivering for the policy's stable window, so a connection that
+	// delivers one frame and dies does not restart the backoff at its base delay.
+	provenAt time.Time
 }
+
+// Bounded redial for ONE kline partition. The 30s watchdog tick is the OBSERVATION cadence; the
+// redial itself backs off from 1s to 30s with full jitter. There is no attempt ceiling: a
+// partition that keeps failing keeps being retried for the life of the process, because a dead
+// partition's symbols have no other producer.
+const (
+	klineReconnectBase = time.Second
+	klineReconnectCap  = 30 * time.Second
+)
 
 func (a *App) klineBackoffPolicy() binancews.Backoff {
 	if a.klineBackoff == (binancews.Backoff{}) {
-		return binancews.DefaultBackoff()
+		return binancews.Backoff{
+			Base:        klineReconnectBase,
+			Max:         klineReconnectCap,
+			StableAfter: 30 * time.Second,
+		}
 	}
 	return a.klineBackoff
 }
 
+// partitionStatsKlineFeed is the optional evidence a feed may offer. A test fake need not.
+type partitionStatsKlineFeed interface {
+	PartitionStats() []binancesdk.PartitionStat
+}
+
+// settleKlinePartitionEpisodes ends an episode only after its partition has BOTH delivered a
+// frame after the redial and stayed delivering for the policy's stable window. A single frame
+// followed by silence keeps the episode (and its grown attempt count): clearing on one frame let
+// a flapping partition redial at the base delay forever. Only the proven partition's entry is
+// cleared; a sister's backoff is untouched.
+func (a *App) settleKlinePartitionEpisodes(feed klineFeed) {
+	if len(a.klinePartitionEpisodes) == 0 {
+		return
+	}
+	stats, ok := feed.(partitionStatsKlineFeed)
+	if !ok {
+		return
+	}
+	now := time.Now()
+	policy := a.klineBackoffPolicy()
+	for _, stat := range stats.PartitionStats() {
+		episode, tracked := a.klinePartitionEpisodes[stat.ID]
+		if !tracked {
+			continue
+		}
+		if episode.provenAt.IsZero() {
+			// The first frame since the redial starts the proof window.
+			if stat.Frames > episode.framesAt {
+				episode.provenAt = now
+				episode.framesAt = stat.Frames
+				if policy.Stable(0) {
+					delete(a.klinePartitionEpisodes, stat.ID)
+				}
+			}
+			continue
+		}
+		// The window elapsed AND another frame arrived inside it: the connection stayed delivering.
+		if stat.Frames > episode.framesAt && policy.Stable(now.Sub(episode.provenAt)) {
+			delete(a.klinePartitionEpisodes, stat.ID)
+		}
+	}
+}
+
+// declareVenueOwnership hands every timeframe of the scope to the venue's kline
+// feed and retires the tape's admitted/applied pair. Every derived timeframe is
+// included: the fold produces 15m through 1w from the 5m feed, so leaving any of
+// them to the tape would restore the two-writer topology this design removed.
 func (a *App) declareVenueOwnership(exchangeID, marketType string) {
 	if a.handler == nil || a.candleEngine == nil || a.tfReg == nil {
 		return
@@ -241,24 +325,63 @@ func (a *App) restartKlineFeedIfSilent(ctx context.Context, exchangeID, marketTy
 		// redialing the same route repeats the outage. The feed logged it once.
 		return false
 	}
+	// A partition that delivered its first frame since its redial is no longer in an episode.
+	// This runs BEFORE the healthy early-return, which is the normal path after recovery.
+	a.settleKlinePartitionEpisodes(feed)
 	silent, havePartitions := feed.SecondsSinceLastFrame()
 	restartNeeded := feed.NeedsRestart()
+	// A terminal transport fault names its partition immediately. Reading it before the healthy
+	// early-return is what lets the re-dial happen on the next 30s tick instead of waiting out
+	// the 60s silence limit, without touching a delivering sister.
+	var faultStat binancesdk.PartitionStat
+	var faultMembers []string
+	faulted := false
+	if faultedFeed, ok := feed.(faultedKlineFeed); ok && len(a.klinePendingAttach) == 0 {
+		faultStat, faultMembers, faulted = faultedFeed.FaultedPartition(binancesdk.KlineFaultRedialWindow)
+	}
 	if len(a.klineSymbols) == 0 && len(a.klinePendingAttach) == 0 && !restartNeeded {
 		return false
 	}
-	if havePartitions && silent < binancesdk.KlineSilenceLimitSeconds && !restartNeeded && len(a.klinePendingAttach) == 0 {
-		a.noteKlineHealthy()
+	if havePartitions && silent < binancesdk.KlineSilenceLimitSeconds && !restartNeeded && !faulted && len(a.klinePendingAttach) == 0 {
 		return false
 	}
-	now := time.Now()
-	if now.Before(a.klineNextAttempt) {
-		return false
+
+	// Partition-scoped recovery first: when one partition is silent and a sister is delivering, the
+	// fault is the partition's, and restarting the fleet would close the healthy sister and mark
+	// symbols that never lost their producer. The per-partition episode gates the redial; there is
+	// no process-wide budget and no terminal state, so this keeps retrying for the life of the
+	// process.
+	if scoped, ok := feed.(partitionScopedKlineFeed); ok && !restartNeeded && len(a.klinePendingAttach) == 0 {
+		if faulted {
+			return a.restartKlinePartition(ctx, exchangeID, marketType, scoped, faultStat, faultMembers, "transport fault")
+		}
+		now := time.Now()
+		if lister, ok := feed.(silentPartitionsKlineFeed); ok {
+			candidates := lister.SilentPartitions(binancesdk.KlineSilenceLimitSeconds)
+			if len(candidates) > 0 {
+				for _, candidate := range candidates {
+					if a.silentPartitionHasTradeEvidence(exchangeID, marketType, candidate.Members, now) {
+						delete(a.klineSilenceHeldLogAt, candidate.Stat.ID)
+						if a.restartKlinePartition(ctx, exchangeID, marketType, scoped, candidate.Stat, candidate.Members, "silence") {
+							return true
+						}
+						// A backing-off or failing redial owns its own episode; it must not
+						// consume the tick for another trading silent partition.
+						continue
+					}
+					a.logSilenceHeldOpen(now, exchangeID, marketType, candidate)
+				}
+				return false
+			}
+		} else if stat, members, found := scoped.SilentPartition(binancesdk.KlineSilenceLimitSeconds); found {
+			if a.silentPartitionHasTradeEvidence(exchangeID, marketType, members, now) {
+				delete(a.klineSilenceHeldLogAt, stat.ID)
+				return a.restartKlinePartition(ctx, exchangeID, marketType, scoped, stat, members, "silence")
+			}
+			a.logSilenceHeldOpen(now, exchangeID, marketType, binancesdk.SilentPartitionCandidate{Stat: stat, Members: members})
+			return false
+		}
 	}
-	a.klineHealthySince = time.Time{}
-	//nolint:gosec // G404: reconnect jitter, not a cryptographic use.
-	delay := a.klineBackoffPolicy().Delay(a.klineFailures, rand.Float64())
-	a.klineFailures++
-	a.klineNextAttempt = now.Add(delay)
 	switch {
 	case restartNeeded || len(a.klinePendingAttach) > 0:
 		a.logger().Error("kline feed: transport recovery required; restarting despite recent frames",
@@ -274,13 +397,22 @@ func (a *App) restartKlineFeedIfSilent(ctx context.Context, exchangeID, marketTy
 			"exchange", exchangeID,
 			"market_type", marketType)
 	}
+	if statsProvider, ok := feed.(partitionStatsKlineFeed); ok {
+		for _, stat := range statsProvider.PartitionStats() {
+			a.binanceMetrics.IncKlinePartitionRestart(exchangeID, marketType, stat.ID, "fleet_restart")
+		}
+	}
 	feed.Stop()
 	fleet := appendMissing(a.klineSymbols, a.klinePendingAttach)
 
 	// Mark before Start can close the holed bucket with a frame from the next bucket.
 	if a.candleEngine != nil {
-		if marked := a.candleEngine.MarkOpenBucketGapped(exchangeID, marketType, binancesdk.KlineFeedInterval, fleet); marked > 0 {
-			a.logger().Warn("kline feed: open buckets marked incomplete across the restart hole", "buckets", marked)
+		marked := a.candleEngine.MarkOpenBucketGapped(exchangeID, marketType, binancesdk.KlineFeedInterval, fleet)
+		if len(marked) > 0 {
+			a.logger().Warn("kline feed: open buckets marked incomplete across the restart hole", "buckets", len(marked))
+			// The mark is applied under the engine lock, so the rebuild has to happen outside it.
+			// A closed parent receives no future frame to trigger the fold on its own.
+			a.candleEngine.RepairAncestors(exchangeID, marketType, binancesdk.KlineFeedInterval, marked)
 		}
 	}
 	a.reserveKlineGapHeads(ctx, exchangeID, marketType, fleet)
@@ -304,6 +436,10 @@ func (a *App) restartKlineFeedIfSilent(ctx context.Context, exchangeID, marketTy
 	a.klineFeed = fresh
 	a.klineSymbols = fleet
 	a.klinePendingAttach = nil
+	// A fresh feed numbers its partitions from scratch, so the old episodes cannot be matched to it.
+	a.klinePartitionEpisodes = nil
+	a.klineSilenceHeldLogAt = nil
+	a.publishKlineSnapshotLocked()
 
 	// THE HOLE THE RESTART JUST LEFT, HEALED THE WAY THE PROCESS RESTART ALREADY HEALS ITS OWN.
 	//
@@ -327,6 +463,175 @@ func (a *App) restartKlineFeedIfSilent(ctx context.Context, exchangeID, marketTy
 	}
 	a.klineGapHeads = nil
 	return false
+}
+
+// partitionScopedKlineFeed is the optional capability a feed may offer; a test fake need not.
+type partitionScopedKlineFeed interface {
+	SilentPartition(float64) (binancesdk.PartitionStat, []string, bool)
+	RestartPartition(int) error
+}
+
+// silentPartitionsKlineFeed lists all silent partitions with a live sister. Unlike
+// SilentPartition, which names only the oldest, it lets the watchdog examine each victim's recent
+// trade evidence instead of letting a quiet partition hide a trading one.
+type silentPartitionsKlineFeed interface {
+	SilentPartitions(float64) []binancesdk.SilentPartitionCandidate
+}
+
+// tradeRecencySource reads the newest admitted trade timestamp for one stream. The handler
+// implements it in production; tests can inject a controlled source.
+type tradeRecencySource interface {
+	LastTradeTimestamp(exchange, marketType, symbol string) (int64, bool)
+}
+
+// silentPartitionHasTradeEvidence reports whether any member of a silent partition traded within
+// the silence limit. Without a source (handler unwired) the legacy restart-on-silence stands;
+// with a source and no recent trade, silence is market quiet, not a lost producer.
+func (a *App) silentPartitionHasTradeEvidence(exchangeID, marketType string, members []string, now time.Time) bool {
+	source := a.tradeRecency
+	if source == nil {
+		if a.handler == nil {
+			return true
+		}
+		source = a.handler
+	}
+	if len(members) == 0 {
+		return true
+	}
+	cutoffMs := now.UnixMilli() - int64(binancesdk.KlineSilenceLimitSeconds)*1000
+	for _, symbol := range members {
+		if ts, ok := source.LastTradeTimestamp(exchangeID, marketType, symbol); ok && ts >= cutoffMs {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) logSilenceHeldOpen(now time.Time, exchangeID, marketType string, candidate binancesdk.SilentPartitionCandidate) {
+	if a.klineSilenceHeldLogAt == nil {
+		a.klineSilenceHeldLogAt = make(map[int]time.Time)
+	}
+	if last, ok := a.klineSilenceHeldLogAt[candidate.Stat.ID]; ok && now.Sub(last) < 5*time.Minute {
+		return
+	}
+	a.klineSilenceHeldLogAt[candidate.Stat.ID] = now
+	a.logger().Warn("kline feed: silence without recent trades; monitoring instead of restarting",
+		"partition_id", candidate.Stat.ID,
+		"exchange", exchangeID,
+		"market_type", marketType,
+		"symbols", len(candidate.Members),
+		"silent_seconds", candidate.Stat.LastFrameAge.Seconds())
+}
+
+// klineRestartCause maps the watchdog's restart trigger onto the bounded metric cause label.
+// A transport fault names the classified disconnect cause when available; silence stays
+// "silence"; fleet restarts use "fleet_restart".
+func klineRestartCause(cause string, stat binancesdk.PartitionStat) string {
+	switch cause {
+	case "transport fault":
+		if stat.LastCloseCause != "" {
+			return stat.LastCloseCause
+		}
+		return "transport_fault"
+	case "silence":
+		return "silence"
+	default:
+		return cause
+	}
+}
+
+// klineRedialFailureCause maps a failed partition redial error onto a small closed label set.
+func klineRedialFailureCause(err error) string {
+	switch {
+	case errors.Is(err, binancews.ErrEdgeBanned):
+		return "edge_banned"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline_exceeded"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "dial_failed"
+	}
+}
+
+// faultedKlineFeed is the optional capability for reacting to a terminal transport error. It is
+// separate so an older fake remains a valid partition-scoped feed.
+type faultedKlineFeed interface {
+	FaultedPartition(float64) (binancesdk.PartitionStat, []string, bool)
+}
+
+// restartKlinePartition heals one silent partition without touching the fleet. The mark is scoped
+// to that partition's members: they are the only symbols whose producer disappeared.
+//
+// The redial is spaced by this partition's own episode. A failed attempt keeps the counter, so a
+// partition that keeps failing backs off instead of hammering; the episode ends only when the
+// partition delivers a frame, and by then only its own entry is cleared.
+func (a *App) restartKlinePartition(
+	ctx context.Context,
+	exchangeID, marketType string,
+	scoped partitionScopedKlineFeed,
+	stat binancesdk.PartitionStat,
+	members []string,
+	cause string,
+) bool {
+	now := time.Now()
+	if a.klinePartitionEpisodes == nil {
+		a.klinePartitionEpisodes = make(map[int]*klinePartitionEpisode)
+	}
+	episode := a.klinePartitionEpisodes[stat.ID]
+	if episode == nil {
+		episode = &klinePartitionEpisode{framesAt: stat.Frames}
+		a.klinePartitionEpisodes[stat.ID] = episode
+	}
+	if now.Before(episode.nextAttempt) {
+		return false
+	}
+	//nolint:gosec // G404: reconnect jitter, not a cryptographic use.
+	delay := a.klineBackoffPolicy().Delay(episode.attempts, rand.Float64())
+	episode.attempts++
+	episode.nextAttempt = now.Add(delay)
+	a.binanceMetrics.IncKlinePartitionRestart(exchangeID, marketType, stat.ID, klineRestartCause(cause, stat))
+
+	a.logger().Error("kline feed: one partition is not delivering; restarting ONLY that partition",
+		"partition", stat.ID,
+		"symbols", len(members),
+		"silent_seconds", stat.LastFrameAge.Seconds(),
+		"cause", cause,
+		"attempt", episode.attempts,
+		"exchange", exchangeID,
+		"market_type", marketType)
+
+	// Mark before the redial can close the holed bucket with a frame from the next bucket.
+	if a.candleEngine != nil {
+		marked := a.candleEngine.MarkOpenBucketGapped(exchangeID, marketType, binancesdk.KlineFeedInterval, members)
+		if len(marked) > 0 {
+			a.logger().Warn("kline feed: open buckets marked incomplete across the partition restart hole",
+				"buckets", len(marked), "partition", stat.ID)
+			// The mark is applied under the engine lock, so the rebuild happens outside it.
+			a.candleEngine.RepairAncestors(exchangeID, marketType, binancesdk.KlineFeedInterval, marked)
+		}
+	}
+	// Heads stay complete for the whole fleet; only the affected members are enqueued below, so a
+	// sister's pending heads are not dropped by this repair.
+	a.reserveKlineGapHeads(ctx, exchangeID, marketType, a.klineSymbols)
+
+	if err := scoped.RestartPartition(stat.ID); err != nil {
+		// The episode keeps its attempt count and deadline: the owner retries THIS partition on a
+		// later tick. The healthy sister is not involved and the watchdog is not disarmed.
+		a.binanceMetrics.IncKlinePartitionRedialFailure(exchangeID, marketType, stat.ID, klineRedialFailureCause(err))
+		a.logger().Error("kline feed: partition restart failed; the scope keeps its other partitions",
+			"partition", stat.ID, "attempt", episode.attempts, "error", err)
+		return a.streamCtx != nil && a.streamCtx.Err() != nil
+	}
+	// RestartPartition preserves the victim's id on the fresh connection, whose frame counter now
+	// starts at zero. The episode survives until that connection proves itself: a dial, or one
+	// frame followed by silence, is not recovery, and the grown attempt count must carry over.
+	episode.framesAt = 0
+	episode.provenAt = time.Time{}
+	if a.gapRecovery != nil {
+		recovery.EnqueueBootGap(ctx, a.gapRecovery, a.klineGapHeads, exchangeID, marketType, members, time.Now())
+	}
+	return a.streamCtx != nil && a.streamCtx.Err() != nil
 }
 
 // extendKlineFeed brings symbols found by periodic discovery under the venue's ownership.

@@ -188,6 +188,16 @@ func (h *StreamTradeHandler) Delivering(exchange, marketType, symbol string) boo
 	return h.lastTradeTimestamp[exchange+":"+marketType+":"+symbol] > 0
 }
 
+// LastTradeTimestamp reports the venue timestamp (ms) of the newest trade admitted for this stream.
+// It is the recent activity evidence for callers deciding whether a silent kline partition is a
+// quiet market or a lost producer; Delivering only says "ever".
+func (h *StreamTradeHandler) LastTradeTimestamp(exchange, marketType, symbol string) (int64, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	ts := h.lastTradeTimestamp[exchange+":"+marketType+":"+symbol]
+	return ts, ts > 0
+}
+
 // tradeGap says the exchange issued aggregate trades this stream never received, and brackets in
 // time where they sat. The payload is gone, so ingestion can only mark the under-counted buckets
 // and let an authoritative record settle them. The bracket spans the previous and current batch

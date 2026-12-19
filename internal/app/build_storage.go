@@ -42,6 +42,7 @@ func (a *App) buildStorage(cfg config.Config, tfReg *candle.TimeframeRegistry, m
 		return fmt.Errorf("failed to initialize redis store: %w", err)
 	}
 	a.redisStore = redisStore
+	redisStore.SetMetrics(a.redisMetrics)
 	a.serverProbe = redisstore.NewRedisServerProbe(redisStore.Client())
 
 	// Realtime outbound event producer. Publishes candle.close on the prefixed
@@ -76,15 +77,17 @@ func (a *App) buildStorage(cfg config.Config, tfReg *candle.TimeframeRegistry, m
 		a.candleEngine.SetMetrics(a.engineMetrics)
 		a.tieredStore = engine.NewTieredStore(a.candleEngine, redisStore, cfg.CandleEngine, a.log)
 		a.tieredStore.SetMetrics(a.engineMetrics)
+		a.hotWriter = a.tieredStore.NewHotWriter(engine.WithHotWriterLogger(a.log))
 		store.Writer = a.tieredStore
 		store.Reader = a.tieredStore
 		store.Catalog = a.tieredStore
 		store.SeedWriter = a.tieredStore
 
-		// Chart WebSocket edge. Built when BOTH the ticket secret and the gateway mint
-		// token are configured, OR the explicit local escape hatch is set. Otherwise the
-		// edge stays disabled (fail-closed, no idle goroutines).
-		if (cfg.RealtimeWSTicketSecret != "" && cfg.RealtimeWSMintToken != "") || cfg.RealtimeWSAuthDisabled {
+		// Chart WebSocket edge. Built when the ticket secret is configured, OR the explicit local
+		// escape hatch is set. The gateway mint token is NOT part of this decision: it enables a
+		// separate mint endpoint, and demanding it here refused to build an edge whose own
+		// /api/ws-ticket (behind the gateway's JWT) was working.
+		if cfg.RealtimeWSTicketSecret != "" || cfg.RealtimeWSAuthDisabled {
 			if cfg.RealtimeWSAuthDisabled {
 				a.logger().Warn("GOWHALE_REALTIME_WS_AUTH_DISABLED=true; the WS chart edge is open to any origin")
 			}
@@ -124,6 +127,13 @@ func (a *App) buildStorage(cfg config.Config, tfReg *candle.TimeframeRegistry, m
 				// Standing cold DATA-completeness invariant (closes the +20h blind spot).
 				a.coldCompleteness = engine.NewColdCompletenessMonitor(qdbStore, redisStore, tfReg, 0, a.log)
 				a.coldCompleteness.SetMetrics(a.engineMetrics)
+				// Let autoSubscribe clear stale Redis active symbols and register the boot fleet
+				// before the first completeness pass reads Redis; 10s is well below the 5m cadence.
+				a.coldCompleteness.SetInitialScanDelay(10 * time.Second)
+				// A parent's mark is its children's claim: reconcile the last closed parent of
+				// every derived TF on the same 5m fleet walk, so an orphaned mark cannot keep
+				// silencing the decision that reads exactly that bucket.
+				a.coldCompleteness.SetDerivedReconciler(a.candleEngine.ReconcileDerivedMarks)
 			}
 		}
 	}

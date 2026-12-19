@@ -67,7 +67,7 @@ top-level sections and no others.
 | --- | --- | --- | --- |
 | `max_symbols_per_instance` | int | `50` | symbols per connection |
 | `max_connections_per_ip` | int | `60` | connections per IP |
-| `trade_buffer_size` | int | `5000` | per-symbol trade ring capacity |
+| `trade_buffer_size` | int | `12000` | per-symbol trade buffer capacity (see `docs/decisions/0043`) |
 
 ### `exchanges[]`
 
@@ -110,6 +110,7 @@ baseline floor by the store.
 | `redis_write_through` | bool | `false` | write candle updates to Redis |
 | `snapshot_interval_ms` | int | `5000` | snapshot cadence |
 | `bingx_min_interval_ms` | int | `300` | minimum BingX update interval |
+| `warm_seed_budget_seconds` | int | `120` | boot warm-seed ceiling (30..240); also `GOWHALE_CANDLE_ENGINE_WARM_SEED_BUDGET_SECONDS` |
 | `redis_cap_by_timeframe` | map | empty | resident candle ZSET cap per timeframe |
 
 The resident cap resolution order is documented in
@@ -195,8 +196,8 @@ environment surface.
 | Variable | Applies | Meaning |
 | --- | --- | --- |
 | `GOWHALE_REALTIME_CHANNEL_PREFIX` | both paths | Pub/Sub prefix, default `gowhale:realtime` |
-| `GOWHALE_REALTIME_WS_TICKET_SECRET` | both paths | HMAC secret for WS tickets; both WS secrets are required, empty disables the edge unless auth is explicitly disabled |
-| `GOWHALE_REALTIME_WS_MINT_TOKEN` | both paths | server-to-gateway secret for `/api/ws-ticket`; the gateway injects `X-Gowhale-Mint-Token` |
+| `GOWHALE_REALTIME_WS_TICKET_SECRET` | both paths | HMAC secret for WS tickets; required to mount the edge, empty disables it unless auth is explicitly disabled |
+| `GOWHALE_REALTIME_WS_MINT_TOKEN` | both paths | optional server-to-gateway secret for `/api/ws-ticket`; when set, the gateway injects `X-Gowhale-Mint-Token` |
 | `GOWHALE_REALTIME_WS_TICKET_TTL_S` | both paths | ticket lifetime, seconds, default `30` |
 | `GOWHALE_REALTIME_WS_ALLOWED_ORIGINS` | both paths | comma-separated exact origins |
 | `GOWHALE_REALTIME_WS_MAX_CONN_AGE_S` | both paths | maximum session age, seconds, default `3600` |
@@ -204,11 +205,13 @@ environment surface.
 | `GOWHALE_REALTIME_WS_MAX_SCOPES_PER_CONNECTION` | both paths | per-connection subscription cap, default `128` |
 | `GOWHALE_REALTIME_WS_AUTH_DISABLED` | both paths | explicit local-only auth disable, default `false` |
 
-`GOWHALE_REALTIME_WS_TICKET_SECRET` and `GOWHALE_REALTIME_WS_MINT_TOKEN` must each
-be at least 32 random bytes; placeholders are rejected at boot. The mint endpoint is
-not a user-auth boundary: the proxy must authenticate the user and inject the mint
-token. `GOWHALE_REALTIME_WS_AUTH_DISABLED=true` is a development/LAN escape hatch:
-the WebSocket edge mounts without a secret, skips ticket validation and accepts any
+`GOWHALE_REALTIME_WS_TICKET_SECRET`, when set, and the optional
+`GOWHALE_REALTIME_WS_MINT_TOKEN` must each be at least 32 random bytes; placeholders
+are rejected at boot. The mint endpoint is not a user-auth boundary: the proxy must
+authenticate the user and, when the mint token is configured, inject it; without the
+token the endpoint must stay behind the gateway's JWT `auth_request`.
+`GOWHALE_REALTIME_WS_AUTH_DISABLED=true` is a development/LAN escape hatch: the
+WebSocket edge mounts without a secret, skips ticket validation and accepts any
 origin. It is never derived from an empty secret.
 
 ### Coinalyze

@@ -1,10 +1,13 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/marxms/go-whale/internal/ingestion/streaming"
 )
 
 // TestValidateCompleteConfig ensures a fully populated config passes validation.
@@ -111,6 +114,50 @@ func TestValidateOutOfRangeNegativeValues(t *testing.T) {
 	}
 }
 
+// TestDefaultTradeBufferCoversMeasuredBurst keeps the shared default above the burst
+// fixture so a config/default drift cannot silently drop trades.
+func TestDefaultTradeBufferCoversMeasuredBurst(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "adapters", "outbound", "binance", "testdata", "burst-2x.json"))
+	if err != nil {
+		t.Fatalf("read burst fixture: %v", err)
+	}
+	var fixture struct {
+		ResolvedCap int `json:"resolvedCap"`
+		BurstTrades int `json:"burstTrades"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatalf("parse burst fixture: %v", err)
+	}
+	if fixture.ResolvedCap < fixture.BurstTrades || streaming.DefaultTradeBufferSize < fixture.ResolvedCap {
+		t.Fatalf("streaming.DefaultTradeBufferSize=%d does not cover fixture resolvedCap=%d burstTrades=%d", streaming.DefaultTradeBufferSize, fixture.ResolvedCap, fixture.BurstTrades)
+	}
+	cfg := Config{}
+	applyDefaults(&cfg)
+	if cfg.TradeBufferSize != streaming.DefaultTradeBufferSize {
+		t.Fatalf("applyDefaults TradeBufferSize=%d, want %d", cfg.TradeBufferSize, streaming.DefaultTradeBufferSize)
+	}
+}
+
+func TestValidateRejectsNegativeTradeBufferSize(t *testing.T) {
+	pass := "secret"
+	cfg := Config{
+		Port:                  "3000",
+		RedisAddr:             "localhost:6379",
+		QuestDB:               QuestDBConfig{PGPassword: &pass},
+		MaxSymbolsPerInstance: 1,
+		MaxConnectionsPerIP:   3,
+		CandleEngine:          CandleEngineConfig{Timeframes: []string{"5m"}},
+		TradeBufferSize:       -1,
+	}
+	err := Validate(cfg)
+	if err == nil {
+		t.Fatal("expected error for negative trade_buffer_size, got nil")
+	}
+	if !strings.Contains(err.Error(), "trade_buffer_size") {
+		t.Fatalf("error = %q, want it to name trade_buffer_size", err)
+	}
+}
+
 // TestApplyDefaults ensures applyDefaults populates zero-value fields with expected values.
 func TestApplyDefaults(t *testing.T) {
 	cfg := Config{}
@@ -134,7 +181,7 @@ func TestApplyDefaults(t *testing.T) {
 		{"RedisMaxRetries", cfg.RedisMaxRetries, 2},
 		{"MaxSymbolsPerInstance", cfg.MaxSymbolsPerInstance, 50},
 		{"MaxConnectionsPerIP", cfg.MaxConnectionsPerIP, 60},
-		{"TradeBufferSize", cfg.TradeBufferSize, 5000},
+		{"TradeBufferSize", cfg.TradeBufferSize, streaming.DefaultTradeBufferSize},
 		{"Derivatives.PollIntervalSec", cfg.Derivatives.PollIntervalSec, 300},
 		// The assertion points at the SINGLE SOURCE instead of copying the number — copying it
 		// here would rebuild the divergence on the other side of the test.
@@ -371,7 +418,12 @@ func TestValidateRealtimeEdgeSecrets(t *testing.T) {
 		{name: "both strong", ticket: strong, mint: strong},
 		{name: "both empty disables the edge"},
 		{name: "explicit local escape", authDisabled: true},
-		{name: "missing mint token", ticket: strong, want: "BOTH"},
+		// The edge serves the chart with TICKET_SECRET alone: it signs the ticket the browser
+		// presents. The mint token belongs to a different topology, and its absence only disables
+		// that endpoint.
+		{name: "ticket alone serves the edge", ticket: strong},
+		{name: "mint alone builds nothing", mint: strong},
+		{name: "short mint", ticket: strong, mint: "short", want: "at least 32"},
 		{name: "short ticket", ticket: "short", mint: strong, want: "at least 32"},
 		{name: "placeholder ticket", ticket: "replace-with-a-long-random-secret", mint: strong, want: "placeholder"},
 		{name: "placeholder mint", ticket: strong, mint: strings.Repeat("replace-with-", 4), want: "placeholder"},

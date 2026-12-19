@@ -34,10 +34,6 @@ const (
 	BingXSpotWSEndpoint = "wss://open-api-ws.bingx.com/market"
 	BingXSwapWSEndpoint = "wss://open-api-swap.bingx.com/swap-market" //nolint:gosec // G101: public WebSocket endpoint, not a credential.
 
-	// DefaultTradeBufferSize is the per-symbol trade buffer used when the
-	// configured TradeBufferSize is zero.
-	DefaultTradeBufferSize = 5000
-
 	// InitialReconnectDelay sets the first reconnect wait; MaxReconnectDelay caps it,
 	// ReconnectBackoffRate multiplies it, and MaxReconnectAttempts zero means infinite
 	// retries.
@@ -62,6 +58,16 @@ const (
 	// BingXReadDeadline is extended on every successful read.
 	BingXReadDeadline = 5 * time.Minute
 )
+
+func initialTradeBufferCap(capacity int) int {
+	if capacity > streaming.TradeInitialPrealloc {
+		return streaming.TradeInitialPrealloc
+	}
+	if capacity < 0 {
+		return 0
+	}
+	return capacity
+}
 
 // BingXClient implements StreamingClient for the BingX exchange.
 //
@@ -89,9 +95,11 @@ type BingXClient struct {
 	connWg     sync.WaitGroup // Only tracks connection-scoped goroutines
 
 	// Internal per-symbol trade buffering
-	tradeBuffers  map[string][]trade.Trade
-	subscriptions map[string]bool // symbol -> subscribed
-	subsMu        sync.RWMutex
+	tradeBuffers         map[string][]trade.Trade
+	tradeBufferMax       map[string]int
+	tradeBufferLastDrain map[string]time.Time
+	subscriptions        map[string]bool // symbol -> subscribed
+	subsMu               sync.RWMutex
 
 	// Write mutex to prevent concurrent writes on the WebSocket
 	writeMu sync.Mutex
@@ -132,6 +140,18 @@ type BingXClient struct {
 	// netdiag correlates a disconnect with drops on other venues; the composition root
 	// injects the process-wide instance.
 	netdiag *netdiag.Correlator
+
+	// metrics is the drop-observability port; partition is the pool connection
+	// index, assigned BEFORE Connect. A cleanup therefore never derives the
+	// partition from map order or from a late symbolMap lookup.
+	metrics   Metrics
+	partition int
+
+	// dropLogMu/dropLogged keep the first log line per (reason, symbol,
+	// partition). The counter keeps every loss; the log keeps one line per
+	// location, so a hot symbol cannot drown a second symbol's first overflow.
+	dropLogMu  sync.Mutex
+	dropLogged map[string]struct{}
 }
 
 // NewBingXClient creates new BingX streaming client.
@@ -154,23 +174,25 @@ func NewBingXClient(config ClientConfig, logs ...*slog.Logger) *BingXClient {
 
 	bufSize := config.TradeBufferSize
 	if bufSize == 0 {
-		bufSize = DefaultTradeBufferSize
+		bufSize = streaming.DefaultTradeBufferSize
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 
 	client := &BingXClient{
-		config:           config,
-		log:              logger.OrDiscard(logs...),
-		tradeBufferSize:  bufSize,
-		tradeBuffers:     make(map[string][]trade.Trade),
-		subscriptions:    make(map[string]bool),
-		ctx:              ctx,
-		cancel:           cancel,
-		reconnectDelay:   InitialReconnectDelay,
-		recoveryCallback: config.RecoveryCallback,
-		gapRecovery:      config.GapRecovery,
-		netdiag:          netdiag.New(),
+		config:               config,
+		log:                  logger.OrDiscard(logs...),
+		tradeBufferSize:      bufSize,
+		tradeBuffers:         make(map[string][]trade.Trade),
+		tradeBufferMax:       make(map[string]int),
+		tradeBufferLastDrain: make(map[string]time.Time),
+		subscriptions:        make(map[string]bool),
+		ctx:                  ctx,
+		cancel:               cancel,
+		reconnectDelay:       InitialReconnectDelay,
+		recoveryCallback:     config.RecoveryCallback,
+		gapRecovery:          config.GapRecovery,
+		netdiag:              netdiag.New(),
 	}
 
 	return client
@@ -178,6 +200,13 @@ func NewBingXClient(config ClientConfig, logs ...*slog.Logger) *BingXClient {
 
 // SetNetdiag injects the cross-venue disconnect correlator.
 func (c *BingXClient) SetNetdiag(correlator *netdiag.Correlator) { c.netdiag = correlator }
+
+// SetMetrics injects the drop-observability port.
+func (c *BingXClient) SetMetrics(metrics Metrics) { c.metrics = metrics }
+
+// SetPartition records the real pool connection index. The pool calls it
+// before Connect so a failed or later cleanup still names the right partition.
+func (c *BingXClient) SetPartition(partition int) { c.partition = partition }
 
 // closed reports whether Close canceled the client lifecycle. A zero-value fixture
 // built in a test without the constructor has a nil ctx; treat that as open rather than
@@ -324,7 +353,7 @@ func (c *BingXClient) Subscribe(ctx context.Context, symbol string) error {
 
 	// Mark as subscribed and initialize buffer
 	c.subscriptions[symbol] = true
-	c.tradeBuffers[symbol] = make([]trade.Trade, 0, c.tradeBufferSize)
+	c.tradeBuffers[symbol] = make([]trade.Trade, 0, initialTradeBufferCap(c.tradeBufferSize))
 	c.subsMu.Unlock()
 
 	// Send subscribe message
@@ -346,17 +375,21 @@ func (c *BingXClient) Unsubscribe(symbol string) error {
 		return nil
 	}
 	c.subsMu.Lock()
-
-	if !c.subscriptions[symbol] {
-		c.subsMu.Unlock()
-		return nil
-	}
-
+	subscribed := c.subscriptions[symbol]
 	delete(c.subscriptions, symbol)
 	delete(c.tradeBuffers, symbol)
 	c.subsMu.Unlock()
 
-	// Send unsubscribe message
+	// The classified-drop series dies with the symbol location, at the same teardown point
+	// as the buffer and BEFORE the unsubscribe frame: a failed frame must not leave a dead
+	// symbol's losses exported, and a re-subscription must not inherit them. It runs even
+	// when the subscription map no longer holds the symbol, so a retried teardown still
+	// converges; the delete is idempotent.
+	c.metrics.deleteTradesDroppedClassified(c.config.ExchangeID, c.canonicalMarketType().String(), symbol)
+
+	if !subscribed {
+		return nil
+	}
 	return c.sendUnsubscribe(symbol)
 }
 
@@ -371,6 +404,24 @@ func (c *BingXClient) GetBufferFillRatio(symbol string) float64 {
 	}
 
 	return float64(len(buffer)) / float64(c.tradeBufferSize)
+}
+
+// GetBufferStats is the timer-sampled snapshot: current fill, high-water mark,
+// resolved cap and last drain. The maps live under subsMu, the same lock that
+// guards the buffer itself, so the sample cannot tear.
+func (c *BingXClient) GetBufferStats(symbol string) (streaming.BufferStats, bool) {
+	c.subsMu.RLock()
+	defer c.subsMu.RUnlock()
+	buffer, ok := c.tradeBuffers[symbol]
+	if !ok {
+		return streaming.BufferStats{}, false
+	}
+	return streaming.BufferStats{
+		Current:   len(buffer),
+		Max:       c.tradeBufferMax[symbol],
+		Capacity:  c.tradeBufferSize,
+		LastDrain: c.tradeBufferLastDrain[symbol],
+	}, true
 }
 
 // GetTrades returns buffered trades and clears the buffer (implements StreamingClient).
@@ -401,6 +452,12 @@ func (c *BingXClient) GetTrades(ctx context.Context, symbol string) ([]trade.Tra
 	// buffer.go Flush already does, so the consumer owns its slice.
 	out := make([]trade.Trade, len(buf))
 	copy(out, buf)
+	// The drain clock moves only when trades actually left the buffer; an
+	// empty poll must not refresh it and mask a stalled drain.
+	if c.tradeBufferLastDrain == nil {
+		c.tradeBufferLastDrain = make(map[string]time.Time)
+	}
+	c.tradeBufferLastDrain[symbol] = time.Now()
 	c.tradeBuffers[symbol] = buf[:0]
 	c.subsMu.Unlock()
 
@@ -793,19 +850,32 @@ func (c *BingXClient) handleTradeMessage(msg map[string]interface{}) {
 
 	// Parse trades and add to buffer
 	for _, item := range data {
-		trade, err := c.parseTrade(symbol, item)
+		parsed, err := c.parseTrade(symbol, item)
 		if err != nil {
-			logger.OrDiscard(c.log).Warn("bingx: trade parse failed", "error", err)
+			if c.firstDropLog(trade.DropMalformedFrame, symbol) {
+				logger.OrDiscard(c.log).Warn("bingx: trade parse failed", "symbol", symbol,
+					"partition", c.partition, "error", err)
+			}
+			c.recordDrop(trade.DropMalformedFrame, symbol)
 			continue
 		}
 
 		// Add to buffer (limit size)
 		if len(c.tradeBuffers[symbol]) < c.tradeBufferSize {
-			c.tradeBuffers[symbol] = append(c.tradeBuffers[symbol], trade)
+			c.tradeBuffers[symbol] = append(c.tradeBuffers[symbol], parsed)
+			if c.tradeBufferMax == nil {
+				c.tradeBufferMax = make(map[string]int)
+			}
+			if len(c.tradeBuffers[symbol]) > c.tradeBufferMax[symbol] {
+				c.tradeBufferMax[symbol] = len(c.tradeBuffers[symbol])
+			}
 			c.tradesIn.Add(1)
 		} else {
-			c.tradesDropped.Add(1)
-			logger.OrDiscard(c.log).Warn("bingx: trade buffer full; dropping trade", "symbol", symbol)
+			if c.firstDropLog(trade.DropBufferOverflow, symbol) {
+				logger.OrDiscard(c.log).Warn("bingx: trade buffer full; dropping trade", "symbol", symbol,
+					"partition", c.partition, "cap", c.tradeBufferSize)
+			}
+			c.recordDrop(trade.DropBufferOverflow, symbol)
 		}
 	}
 	c.subsMu.Unlock()
@@ -881,6 +951,13 @@ func (c *BingXClient) cleanupOnError(err error) {
 	for symbol, buffer := range c.tradeBuffers {
 		if len(buffer) > 0 {
 			totalBufferedTrades += len(buffer)
+			// Every discarded item is ONE local drop. Counting the buffer once
+			// would make N losses look like one; counting after the reset below
+			// would hide them entirely. Iteration order is irrelevant: each item
+			// carries its own symbol and the client's pre-assigned partition.
+			for range buffer {
+				c.recordDrop(trade.DropCleanupDiscard, symbol)
+			}
 			logger.OrDiscard(c.log).Warn("bingx: discarding buffered trades due to disconnect",
 				"trades", len(buffer), "symbol", symbol)
 		}
@@ -890,12 +967,12 @@ func (c *BingXClient) cleanupOnError(err error) {
 	// Destroying the map would cause trade loss if handleTradeMessage runs before
 	// buffers are recreated (BingX handles this via direct map access, but this is safer).
 	for symbol := range c.tradeBuffers {
-		c.tradeBuffers[symbol] = make([]trade.Trade, 0, c.tradeBufferSize)
+		c.tradeBuffers[symbol] = make([]trade.Trade, 0, initialTradeBufferCap(c.tradeBufferSize))
 	}
 	// Ensure subscriptions without buffers get buffers (defensive)
 	for symbol := range c.subscriptions {
 		if _, exists := c.tradeBuffers[symbol]; !exists {
-			c.tradeBuffers[symbol] = make([]trade.Trade, 0, c.tradeBufferSize)
+			c.tradeBuffers[symbol] = make([]trade.Trade, 0, initialTradeBufferCap(c.tradeBufferSize))
 		}
 	}
 	// IMPORTANT: We do NOT clear the subscriptions map
@@ -911,6 +988,45 @@ func (c *BingXClient) cleanupOnError(err error) {
 		logger.OrDiscard(c.log).Warn("bingx: cleanup complete",
 			"cleared_buffers", bufferCount, "preserved_subscriptions", subscriptionCount)
 	}
+}
+
+// canonicalMarketType maps the venue vocabulary to the canonical label. The config uses
+// "swap"; the metric carries "future", so BingX and Binance share one label. Increment and
+// cleanup MUST derive it through this one function, or the delete would target a label the
+// series never had and the cardinality would keep growing.
+func (c *BingXClient) canonicalMarketType() market.MarketType {
+	marketType := market.MarketType(c.config.MarketType)
+	if canonical, err := market.ParseMarketType(c.config.MarketType); err == nil {
+		marketType = canonical
+	}
+	return marketType
+}
+
+// recordDrop spends one local cleanup loss on the legacy counter and on the
+// classified series carrying reason, symbol, market and the real partition.
+// It never advances a provider-missing count: a cleanup discard is a LOCAL
+// loss and must not be reported as a gap the exchange caused.
+func (c *BingXClient) recordDrop(reason trade.DropReason, symbol string) uint64 {
+	total := c.tradesDropped.Add(1)
+	c.metrics.incTradesDroppedClassified(c.config.ExchangeID, c.canonicalMarketType().String(), symbol, c.partition, string(reason))
+	return total
+}
+
+// firstDropLog reports whether this (reason, symbol, partition) is being logged
+// for the first time. The counter keeps every loss; the log keeps one line per
+// location, so a hot symbol cannot hide another symbol's first overflow.
+func (c *BingXClient) firstDropLog(reason trade.DropReason, symbol string) bool {
+	c.dropLogMu.Lock()
+	defer c.dropLogMu.Unlock()
+	if c.dropLogged == nil {
+		c.dropLogged = make(map[string]struct{})
+	}
+	key := string(reason) + "|" + symbol + "|" + strconv.Itoa(c.partition)
+	if _, exists := c.dropLogged[key]; exists {
+		return false
+	}
+	c.dropLogged[key] = struct{}{}
+	return true
 }
 
 // handleDisconnect handles connection loss and triggers reconnection. It is the single entry

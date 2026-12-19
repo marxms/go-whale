@@ -58,6 +58,54 @@ func (m *mockSharedStreamingClient) IsSharedSubscriptionClient() bool {
 	return true
 }
 
+type quietRecordingClient struct {
+	mockStreamingClient
+	marked []string
+}
+
+func (q *quietRecordingClient) MarkQuietSymbol(symbol string) {
+	q.marked = append(q.marked, symbol)
+}
+
+type quietBatchClient struct {
+	quietRecordingClient
+}
+
+func (q *quietBatchClient) SubscribeAll(_ []string) error { return nil }
+
+// A venue-session (TradFi) classification recorded before the shared client exists must be
+// applied when the symbol subscribes, individually or in batch. Crypto symbols stay unmarked.
+func TestHybridManagerMarkQuietSymbols(t *testing.T) {
+	client := &quietRecordingClient{}
+	manager := NewHybridManager(noopTradeHandler{}, 1, map[string]streaming.ClientFactory{
+		"binance": func(streaming.ClientConfig) (streaming.StreamingClient, error) { return client, nil },
+	})
+	manager.MarkQuietSymbols("binance", market.Future, []string{"AAPL/USDT"})
+	if err := manager.Subscribe(context.Background(), "AAPL/USDT", "binance", market.Future); err != nil {
+		t.Fatalf("subscribe AAPL: %v", err)
+	}
+	if err := manager.Subscribe(context.Background(), "BTC/USDT", "binance", market.Future); err != nil {
+		t.Fatalf("subscribe BTC: %v", err)
+	}
+	if len(client.marked) != 1 || client.marked[0] != "AAPL/USDT" {
+		t.Fatalf("marked = %v, want only AAPL/USDT", client.marked)
+	}
+}
+
+func TestHybridManagerMarkQuietSymbolsOnBatchSubscribe(t *testing.T) {
+	client := &quietBatchClient{}
+	manager := NewHybridManager(noopTradeHandler{}, 1, map[string]streaming.ClientFactory{
+		"binance": func(streaming.ClientConfig) (streaming.StreamingClient, error) { return client, nil },
+	})
+	manager.MarkQuietSymbols("binance", market.Future, []string{"AAPL/USDT"})
+	if _, err := manager.SubscribeAll(context.Background(), []string{"AAPL/USDT", "BTC/USDT"}, "binance", market.Future); err != nil {
+		t.Fatalf("batch subscribe: %v", err)
+	}
+	if len(client.marked) != 1 || client.marked[0] != "AAPL/USDT" {
+		t.Fatalf("marked = %v, want only AAPL/USDT", client.marked)
+	}
+}
+
 // The catalog belongs to ONE manager. Two managers built with different catalogs in
 // the same process must resolve their own exchange to their own client; a package-level
 // registry made the first lookup win for both.

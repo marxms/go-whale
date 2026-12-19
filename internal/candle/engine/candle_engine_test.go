@@ -164,6 +164,138 @@ func TestOnCandleClose_DoesNotFireOnSameBucket(t *testing.T) {
 	}
 }
 
+// A venue kline is a RUNNING TOTAL. When the next bucket arrives and no x=true frame ever settled
+// the previous one, the last total we hold is permanently short — the venue never resends a
+// finished bucket — so the closed bucket must carry the mark rather than claim to be exact.
+func TestUpdateCandle_CloseFinalityDecidesTheGapMark(t *testing.T) {
+	const (
+		exchange   = "binance"
+		marketType = "future"
+		symbol     = "FINALITY/USDT"
+		tf         = "5m"
+		source     = string(candle.CandleMergeSourceWSKline)
+		bucket     = int64(1_700_000_000_000)
+		fiveMin    = int64(5 * 60 * 1000)
+	)
+
+	cases := []struct {
+		name       string
+		final      bool
+		wantMarked bool
+	}{
+		{name: "final frame keeps the closed bucket clean", final: true},
+		{name: "missing final frame marks the closed bucket", final: false, wantMarked: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ce := newTestEngine()
+			var closed candle.Candle
+			ce.OnCandleClose(func(_ CompositeKey, c candle.Candle) { closed = c })
+
+			ce.UpdateCandle(exchange, marketType, symbol, tf, candle.Candle{
+				Timestamp: bucket, Open: 100, High: 110, Low: 90, Close: 105, Volume: 10,
+				Source: source, KlineEventAt: 1, Final: tc.final, FinalKnown: true,
+			})
+			ce.UpdateCandle(exchange, marketType, symbol, tf, candle.Candle{
+				Timestamp: bucket + fiveMin, Open: 105, High: 115, Low: 95, Close: 110, Volume: 10,
+				Source: source, KlineEventAt: 2, Final: true, FinalKnown: true,
+			})
+
+			stored := ce.GetCandleByTimestamp(exchange, marketType, symbol, tf, bucket)
+			if stored == nil {
+				t.Fatal("the closed bucket vanished")
+			}
+			if stored.HasGap != tc.wantMarked {
+				t.Fatalf("stored HasGap = %v, want %v", stored.HasGap, tc.wantMarked)
+			}
+			if closed.HasGap != tc.wantMarked {
+				t.Fatalf("the close copy HasGap = %v, want %v — the mark must travel with the close",
+					closed.HasGap, tc.wantMarked)
+			}
+			if tc.wantMarked {
+				if stored.GapKind != candle.GapUnknown {
+					t.Fatalf("GapKind = %v, want the unknown zero value", stored.GapKind)
+				}
+				if cause := stored.GapCauseName(); cause != "unknown" {
+					t.Fatalf("GapCauseName = %q, want unknown", cause)
+				}
+			}
+		})
+	}
+}
+
+// A final frame for the SAME bucket settles it before the roll: the venue's total covers the whole
+// interval, so the bucket must close clean even though earlier frames did not carry the flag.
+func TestUpdateCandle_FinalSameBucketFrameSettlesBeforeTheNextBucket(t *testing.T) {
+	ce := newTestEngine()
+	const (
+		exchange   = "binance"
+		marketType = "future"
+		symbol     = "SETTLED/USDT"
+		tf         = "5m"
+		source     = string(candle.CandleMergeSourceWSKline)
+		bucket     = int64(1_700_000_000_000)
+		fiveMin    = int64(5 * 60 * 1000)
+	)
+
+	ce.UpdateCandle(exchange, marketType, symbol, tf, candle.Candle{
+		Timestamp: bucket, Open: 100, High: 110, Low: 90, Close: 105, Volume: 8,
+		Source: source, KlineEventAt: 1, FinalKnown: true,
+	})
+	ce.UpdateCandle(exchange, marketType, symbol, tf, candle.Candle{
+		Timestamp: bucket, Open: 100, High: 112, Low: 89, Close: 108, Volume: 12,
+		Source: source, KlineEventAt: 2, Final: true, FinalKnown: true,
+	})
+	ce.UpdateCandle(exchange, marketType, symbol, tf, candle.Candle{
+		Timestamp: bucket + fiveMin, Open: 108, High: 115, Low: 100, Close: 111, Volume: 5,
+		Source: source, KlineEventAt: 3, Final: true, FinalKnown: true,
+	})
+
+	stored := ce.GetCandleByTimestamp(exchange, marketType, symbol, tf, bucket)
+	if stored == nil {
+		t.Fatal("the closed bucket vanished")
+	}
+	if stored.HasGap {
+		t.Fatalf("a bucket whose final frame arrived before the next bucket was marked: %+v", *stored)
+	}
+}
+
+// A bucket restored from storage carries no finality knowledge: `x` is not persisted, so the
+// stored record cannot prove whether its last frame was final. Treating that silence as "no final
+// frame arrived" marked every symbol on the first live bucket after a restart.
+func TestUpdateCandle_StoredBucketWithoutFinalityKnowledgeIsNotMarked(t *testing.T) {
+	ce := newTestEngine()
+	const (
+		exchange   = "binance"
+		marketType = "future"
+		symbol     = "RESTORED/USDT"
+		tf         = "5m"
+		source     = string(candle.CandleMergeSourceWSKline)
+		bucket     = int64(1_700_000_000_000)
+		fiveMin    = int64(5 * 60 * 1000)
+	)
+
+	// The shape of a warm-boot restore: the source is ws_kline, but nothing proves finality.
+	ce.UpdateCandle(exchange, marketType, symbol, tf, candle.Candle{
+		Timestamp: bucket, Open: 100, High: 110, Low: 90, Close: 105, Volume: 10,
+		Source: source,
+	})
+	// The first live bucket after the restart closes it.
+	ce.UpdateCandle(exchange, marketType, symbol, tf, candle.Candle{
+		Timestamp: bucket + fiveMin, Open: 105, High: 115, Low: 95, Close: 110, Volume: 10,
+		Source: source, KlineEventAt: 1, FinalKnown: true,
+	})
+
+	got := ce.GetCandleByTimestamp(exchange, marketType, symbol, tf, bucket)
+	if got == nil {
+		t.Fatal("the restored bucket vanished")
+	}
+	if got.HasGap {
+		t.Fatalf("a restored bucket without finality knowledge was marked on the first live close: "+
+			"%+v — x is not persisted, so its absence cannot prove the bucket was short", *got)
+	}
+}
+
 func TestSeedCandles(t *testing.T) {
 	ce := newTestEngine()
 	seed := []candle.Candle{
@@ -493,5 +625,124 @@ func TestGetLatestTimestamp_CallerCancellationReachesRedisRead(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("GetLatestTimestamp took %v after cancellation; it waited on its own deadline", elapsed)
+	}
+}
+
+// TestHasBucketReportsOnlyARetainedExactBucket pins the cheap admission check the operator re-proof
+// endpoint uses: the ring must hold the EXACT bucket, not merely the key or a neighbour.
+func TestHasBucketReportsOnlyARetainedExactBucket(t *testing.T) {
+	t.Parallel()
+
+	const (
+		exchange = "binance"
+		market   = "future"
+		symbol   = "REPROOF/USDT"
+	)
+	step := int64(5 * 60 * 1000)
+	ts := candle.BucketTimestamp(time.Now().Add(-time.Hour).UnixMilli(), "5m")
+	ce := newTestEngine()
+	ce.UpdateCandle(exchange, market, symbol, "5m", candle.Candle{Timestamp: ts, Open: 1, Close: 1, Volume: 1})
+
+	if !ce.HasBucket(exchange, market, symbol, "5m", ts) {
+		t.Fatal("a retained bucket was reported missing")
+	}
+	if ce.HasBucket(exchange, market, symbol, "5m", ts-step) {
+		t.Fatal("an absent bucket was reported retained")
+	}
+	if ce.HasBucket(exchange, market, symbol, "15m", ts) {
+		t.Fatal("a bucket from another timeframe was reported retained")
+	}
+	if ce.HasBucket(exchange, market, "OTHER/USDT", "5m", ts) {
+		t.Fatal("a bucket from another symbol was reported retained")
+	}
+}
+
+// TestMarkOfReportsOneRetainedBucketMark pins the cheap mark read the inline proof uses: it names
+// the bucket's cause and refuses a timestamp the ring does not hold.
+func TestMarkOfReportsOneRetainedBucketMark(t *testing.T) {
+	t.Parallel()
+
+	const (
+		exchange = "binance"
+		market   = "future"
+		symbol   = "MARKOF/USDT"
+		tf       = "5m"
+	)
+	ts := candle.BucketTimestamp(time.Now().Add(-time.Hour).UnixMilli(), tf)
+	ce := newTestEngine()
+	ce.UpdateCandle(exchange, market, symbol, tf, candle.Candle{
+		Timestamp: ts, Open: 1, High: 2, Low: 0.5, Close: 1.5, Volume: 10,
+		HasGap: true, GapKind: candle.GapProvisional,
+	})
+
+	mark, ok := ce.MarkOf(exchange, market, symbol, tf, ts)
+	if !ok {
+		t.Fatal("a retained bucket has no mark")
+	}
+	if !mark.HasGap || mark.GapKind != candle.GapProvisional || mark.Cause != "provisional" || mark.Timestamp != ts {
+		t.Fatalf("mark = %+v, want the retained provisional mark", mark)
+	}
+	if _, ok := ce.MarkOf(exchange, market, symbol, tf, ts-int64(5*60*1000)); ok {
+		t.Fatal("an absent bucket reported a mark")
+	}
+}
+
+// TestClosedBucketMarkedRequestsPostCloseRepairOnNativeClose pins the native close path: when a
+// newer frame pushes a bucket carrying a mark out of the head, the mark gets a targeted post-close
+// repair. Without it, a bucket that was open during the boot repair (non-authoritative snapshot,
+// no confirmation) stays provisional forever; the next frame only rebuilds its ancestors.
+func TestClosedBucketMarkedRequestsPostCloseRepairOnNativeClose(t *testing.T) {
+	t.Parallel()
+
+	const (
+		exchange = "binance"
+		market   = "future"
+		symbol   = "CLOSEMARK/USDT"
+		tf       = "5m"
+	)
+	step := int64(5 * 60 * 1000)
+	closedTS := candle.BucketTimestamp(time.Now().Add(-time.Hour).UnixMilli(), tf)
+
+	for _, tc := range []struct {
+		name   string
+		marked bool
+	}{
+		{name: "marked bucket requests", marked: true},
+		{name: "clean bucket stays silent", marked: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ce := newTestEngine()
+			ce.UpdateCandle(exchange, market, symbol, tf, candle.Candle{
+				Timestamp: closedTS, Open: 1, High: 2, Low: 0.5, Close: 1.5,
+				Volume: 10, TakerBuyVolume: 6, TakerSellVolume: 4,
+				Source: string(candle.CandleMergeSourceWSKline), Final: true, FinalKnown: true,
+				HasGap: tc.marked, GapKind: candle.GapProvisional,
+			})
+
+			var requested []int64
+			ce.OnClosedBucketMarked(func(key CompositeKey, ts int64) {
+				if key != (CompositeKey{exchange, market, symbol, tf}) {
+					t.Errorf("post-close repair requested for %+v", key)
+				}
+				requested = append(requested, ts)
+			})
+			ce.UpdateCandle(exchange, market, symbol, tf, candle.Candle{
+				Timestamp: closedTS + step, Open: 1.5, High: 2, Low: 1, Close: 1.8,
+				Volume: 10, TakerBuyVolume: 6, TakerSellVolume: 4,
+				Source: string(candle.CandleMergeSourceWSKline), Final: true, FinalKnown: true,
+			})
+
+			if tc.marked {
+				if len(requested) != 1 || requested[0] != closedTS {
+					t.Fatalf("post-close requests = %v, want exactly [%d]", requested, closedTS)
+				}
+				return
+			}
+			if len(requested) != 0 {
+				t.Fatalf("clean bucket requested a post-close repair: %v", requested)
+			}
+		})
 	}
 }

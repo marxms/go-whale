@@ -235,21 +235,27 @@ func (ts *TieredStore) FoldSeedBatch(exchange, marketType, symbol, timeframe str
 }
 
 // PersistSeedBatch writes an already-folded batch to the durable tiers. They deliberately get
-// different slices: cold gets the merged view, because ILP has no NULL and a kline without taker
-// data would replace a measured pair with 0/0; Redis gets the raw batch, which already protects
-// the pair itself. Handing the union to Redis would forge authority: it carries the batch's
-// rest_total label over values reconstructed locally.
+// different slices: cold gets the RAW batch (protected against the stored taker pair), because
+// ILP has no NULL and a kline without taker data would replace a measured pair with 0/0; Redis
+// gets the raw batch, which already protects the pair itself. Handing the union to Redis would
+// forge authority: it carries the batch's rest_total label over values reconstructed locally.
+//
+// THE COLD TIER CANNOT RECEIVE THE FOLDED VIEW: the fold returns at most the engine ring's
+// capacity (800 in production), so a 2,000-bucket seed or a multi-day repair wrote only 800 and
+// left the rest of the block forever. The raw batch is the full history; protectSeedTaker gives
+// it the stored taker pair where the incoming has none.
 func (ts *TieredStore) PersistSeedBatch(ctx context.Context, exchange, marketType, symbol, timeframe string, merged, raw []candle.Candle) error {
-	protected, err := ts.protectSeedTaker(ctx, exchange, marketType, symbol, timeframe, merged)
+	protected, err := ts.protectSeedTaker(ctx, exchange, marketType, symbol, timeframe, seedColdView(merged, raw))
 	if err != nil {
 		return err // No degraded replacement reaches either durable tier after a failed read.
 	}
-	repairErr := ts.admitSeedRepairs(ctx, exchange, marketType, symbol, timeframe, protected)
-	// A failed ancestor admission must not suppress the independent hot write.
-	var coldErr error
-	if repairErr == nil {
-		coldErr = ts.appendClosedToCold(ctx, exchange, marketType, symbol, timeframe, protected)
-	}
+	repairErr := ts.admitSeedRepairs(ctx, exchange, marketType, symbol, timeframe, merged)
+	// THE MAIN BATCH REACHES THE COLD TIER EVEN WHEN AN ANCESTOR REPAIR FAILED. The two are
+	// independent admissions: the ancestor path asks the ring's OLDEST bars in, the main batch
+	// is the seed's own window. Skipping the main one because an ancestor could not be
+	// admitted left the visible hole in place — measured on CVC, whose boot seed logged the
+	// fold and wrote nothing, so the 288-bucket interior hole survived every restart.
+	coldErr := ts.appendClosedToCold(ctx, exchange, marketType, symbol, timeframe, protected)
 	redisErr := ts.redis.SeedCandlesBatch(ctx, exchange, marketType, symbol, timeframe, raw)
 	if repairErr != nil {
 		return repairErr
@@ -350,13 +356,39 @@ func (ts *TieredStore) protectSeedTaker(ctx context.Context, exchange, marketTyp
 		if protected == nil {
 			protected = append([]candle.Candle(nil), merged...)
 		}
-		protected[i] = candle.UnionSeedInto(stored, c, tfMs, now.UnixMilli())
+		union := candle.UnionSeedInto(stored, c, tfMs, now.UnixMilli())
+		if stored.HasGap && !union.HasGap {
+			ts.metrics.incGapMarkCleared("seed_union")
+		}
+		protected[i] = union
 	}
 	if protected == nil {
 		return merged, nil // Confirmed empty/unmeasured history still accepts new buckets.
 	}
 	ts.engine.SeedCandles(exchange, marketType, symbol, timeframe, protected)
 	return protected, nil
+}
+
+// seedColdView is the batch the COLD tier receives: every raw candle, with the folded view's
+// values wherever the ring already holds that bucket. The ring is capacity-bounded, so `merged`
+// alone truncates a long seed; the raw alone misses a resident taker pair the cold has never
+// seen. Per timestamp, each side supplies exactly what it knows.
+func seedColdView(merged, raw []candle.Candle) []candle.Candle {
+	if len(merged) == 0 || len(raw) == 0 {
+		return raw
+	}
+	byTs := make(map[int64]candle.Candle, len(merged))
+	for _, c := range merged {
+		byTs[c.Timestamp] = c
+	}
+	out := make([]candle.Candle, len(raw))
+	copy(out, raw)
+	for i := range out {
+		if c, ok := byTs[out[i].Timestamp]; ok {
+			out[i] = c
+		}
+	}
+	return out
 }
 
 // SeedCandlesBatch folds a historical run into the engine and persists it to the Redis and cold
@@ -397,6 +429,39 @@ func (ts *TieredStore) ReplaceCandle(ctx context.Context, exchange, marketType, 
 func (ts *TieredStore) GetCandleByTimestamp(_ context.Context, exchange, marketType, symbol, timeframe string, timestamp int64) (*candle.Candle, error) {
 	c := ts.engine.GetCandleByTimestamp(exchange, marketType, symbol, timeframe, timestamp)
 	return c, nil
+}
+
+// ColdDurable reports whether the bar is readable from the cold tier after the adapter's apply
+// barrier. A hot copy is not proof of durability: the WAL target must be applied AND the bar must
+// be readable from the cold, never inferred from the hot tier.
+func (ts *TieredStore) ColdDurable(ctx context.Context, exchange, marketType, symbol, timeframe string, barMs int64) (bool, error) {
+	if ts.cold == nil {
+		return false, nil
+	}
+	if barrier, ok := ts.cold.(candle.ColdStoreApplyBarrier); ok {
+		target, err := barrier.CaptureApplyTarget(ctx)
+		if err != nil {
+			ts.metrics.incColdDurableFalse(exchange, marketType)
+			return false, err
+		}
+		if err := barrier.WaitApplied(ctx, target); err != nil {
+			ts.metrics.incColdDurableFalse(exchange, marketType)
+			return false, err
+		}
+	}
+	bar := time.UnixMilli(barMs)
+	candles, err := ts.cold.QueryRange(ctx, exchange, marketType, symbol, timeframe, bar, bar, 1)
+	if err != nil {
+		ts.metrics.incColdDurableFalse(exchange, marketType)
+		return false, err
+	}
+	for _, c := range candles {
+		if c.Timestamp == barMs {
+			return true, nil
+		}
+	}
+	ts.metrics.incColdDurableFalse(exchange, marketType)
+	return false, nil
 }
 
 // GetCandlesDesc returns the newest limit bars, reconciling with the cold tier when it is fresher.
@@ -501,6 +566,14 @@ func (ts *TieredStore) GetCandlesByScoreRange(ctx context.Context, exchange, mar
 		return hot, nil
 	}
 
+	if err := ts.awaitColdApply(ctx); err != nil {
+		logger.OrDiscard(ts.log).Warn("cold apply barrier failed; returning hot data only",
+			"exchange", exchange, "market_type", marketType, "symbol", symbol,
+			"timeframe", timeframe, "error", err)
+		ts.metrics.incColdDurableFalse(exchange, marketType)
+		return hot, nil
+	}
+
 	cold, err := ts.cold.QueryRange(ctx, exchange, marketType, symbol, timeframe, from, to, wantBuckets)
 	if err != nil {
 		logger.OrDiscard(ts.log).Warn("cold store score-range query failed; returning hot data only", "error", err)
@@ -508,6 +581,33 @@ func (ts *TieredStore) GetCandlesByScoreRange(ctx context.Context, exchange, mar
 	}
 
 	return ascendingByTimestamp(mergeCandles(hot, cold)), nil
+}
+
+// coldApplyBarrierTimeout bounds how long a read waits for the cold writer to apply what it
+// already admitted. A stalled WAL must degrade one read, not pin the caller that validates a
+// repair; the wait is best-effort and never an error path.
+const coldApplyBarrierTimeout = 2 * time.Second
+
+// awaitColdApply closes the window between "the writer admitted the bar" and "the cold tier can
+// serve it". A repair validated inside that window is judged before its row exists, so a correct
+// repair is reported missing and resent up to the retry cap, re-fetching REST each time. Waiting
+// on the target captured HERE means every write admitted before this read is applied before the
+// read. Without a barrier the tier is read as before; with one, a timeout or capture failure is
+// returned so the caller can degrade to hot-only instead of failing or blocking indefinitely.
+func (ts *TieredStore) awaitColdApply(ctx context.Context) error {
+	barrier, ok := ts.cold.(candle.ColdStoreApplyBarrier)
+	if !ok {
+		return nil
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, coldApplyBarrierTimeout)
+	defer cancel()
+
+	target, err := barrier.CaptureApplyTarget(waitCtx)
+	if err != nil {
+		return err
+	}
+	return barrier.WaitApplied(waitCtx, target)
 }
 
 // coldScoreWindow turns a score range into the bounds and row budget of the cold read that
@@ -644,16 +744,87 @@ func (ts *TieredStore) coldWriteFloor(now time.Time) (time.Time, bool) {
 // hot-only. Every in-retention candle reaches the writer, including OHLCV-only buckets, because
 // PersistSeedBatch already protects missing taker measurements. An abort leaves later candles
 // unadmitted; admitted entries belong to the pipeline and must not be replayed.
+// coldDiffThreshold is the batch size above which the cold append asks what the tier already
+// holds. Below it the read costs more than the redundant writes.
+const coldDiffThreshold = 128
+
+// withoutExistingColdBuckets removes the bars the durable tier already stores UNCHANGED. A repair
+// whose write budget expires mid-way used to restart from the head on every retry — the same ~800
+// bars re-admitted forever while the oldest ~150 of the block never arrived. With the diff, each
+// attempt starts where the tier actually is.
+//
+// EXISTENCE IS NOT ENOUGH: a boot re-seeds the venue's history, and the earlier filter rewrote
+// every stored bucket just because the timestamp matched — the measured restart wave (~800
+// buckets x 8 TFs x 500 symbols) that saturated the WAL. The stored record is now COMPARED on the
+// fields the tier round-trips (OHLCV + taker): equal values are skipped, a correction is kept,
+// and an absent bucket is kept (a lost row is a hole the seed exists to heal).
+//
+// A failed read returns the batch UNCHANGED: not knowing what exists must never drop a bar.
+func (ts *TieredStore) withoutExistingColdBuckets(ctx context.Context, exchange, marketType, symbol, timeframe string, cs []candle.Candle) []candle.Candle {
+	if ts.cold == nil {
+		return cs
+	}
+	tfMs, ok := candle.ParseTimeframeMs(timeframe)
+	if !ok || tfMs <= 0 {
+		return cs
+	}
+	minTs, maxTs := cs[0].Timestamp, cs[0].Timestamp
+	for _, c := range cs {
+		if c.Timestamp < minTs {
+			minTs = c.Timestamp
+		}
+		if c.Timestamp > maxTs {
+			maxTs = c.Timestamp
+		}
+	}
+	expected := candle.ExpectedBuckets(minTs, maxTs, tfMs)
+	if expected <= 0 || expected > 5000 {
+		return cs
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	rows, err := ts.cold.QueryRange(readCtx, exchange, marketType, symbol, timeframe,
+		time.UnixMilli(minTs), time.UnixMilli(maxTs), int(expected))
+	if err != nil {
+		return cs
+	}
+	if len(rows) == 0 {
+		return cs
+	}
+	stored := make(map[int64]candle.Candle, len(rows))
+	for _, c := range rows {
+		stored[c.Timestamp] = c
+	}
+	out := make([]candle.Candle, 0, len(cs))
+	for _, c := range cs {
+		if current, ok := stored[c.Timestamp]; ok && candle.SameSeedPersistedValues(current, c) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
 func (ts *TieredStore) appendClosedToCold(ctx context.Context, exchange, marketType, symbol, timeframe string, cs []candle.Candle) error {
 	if ts.coldAppender == nil {
 		return nil
+	}
+	if len(cs) > coldDiffThreshold {
+		cs = ts.withoutExistingColdBuckets(ctx, exchange, marketType, symbol, timeframe, cs)
 	}
 	var cutoff int64
 	if floor, clamped := ts.coldWriteFloor(time.Now()); clamped {
 		cutoff = floor.UnixMilli()
 	}
 	appended := 0
-	for i := range cs {
+	// NEWEST FIRST. The admission is bounded by the caller's deadline, and a long seed
+	// window (seven days of 5m = ~2000 buckets) does not fit it when the cold pipeline is
+	// busy. Ascending order spent the whole budget re-admitting history that was already
+	// stored and expired before reaching the head — the tail gap the operator could see
+	// survived every pass. Descending order admits the head first, so a cut leaves the OLD
+	// history for the next scan and never the visible edge. The write is idempotent (DEDUP),
+	// so re-admitting an existing bucket is harmless.
+	for i := len(cs) - 1; i >= 0; i-- {
 		if cutoff > 0 && cs[i].Timestamp < cutoff {
 			continue // would re-create a partition retention already dropped
 		}

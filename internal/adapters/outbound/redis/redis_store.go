@@ -78,7 +78,17 @@ type RedisStore struct {
 	// subCache memoizes GetAllActiveSymbols for this store. It is per-instance state: a cache
 	// shared across stores would let one store serve data another had already invalidated.
 	subCache cachedSubscriptions
+	// fleet is the subscription set discovery selected, per scope. It exists so a write cannot
+	// widen the authoritative registry: gap backfills and seeds still run for symbols that are no
+	// longer subscribed, and every one of them used to re-register itself.
+	fleetMu sync.RWMutex
+	fleet   map[string]map[string]struct{}
+	// metrics is the injected observability port. Zero value = safe no-op.
+	metrics Metrics
 }
+
+// SetMetrics injects the observability port. The composition root calls it before writes.
+func (s *RedisStore) SetMetrics(m Metrics) { s.metrics = m }
 
 // NewRedisStore builds the hot tier and verifies connectivity. ctx bounds the startup ping
 // (5s ceiling): the composition root has no request context, while tests can pass theirs.
@@ -371,6 +381,27 @@ func (s *RedisStore) SeedCandlesBatch(ctx context.Context, exchange, marketType,
 					merged.High = bar.High
 					merged.Low = bar.Low
 				}
+				// A settled, STAMPED, AUTHORITATIVE read is the exchange's own record for the bucket.
+				// Adopt its completeness mark and provenance even when the existing row is marked: a
+				// repair exists to clear that mark, and preserving it here made clearing impossible —
+				// measured on BTC 4h/1d, where hasGap=1|p survived every operator proof while the
+				// ring was clear. AUTHORITY IS THE ENGINE'S RULE, not "has stamps": the record must be
+				// a total with a measured taker pair and must have settled past KlineSettleGraceMs
+				// (candle.IsAuthoritativeClosedTotal). A taker-less FetchOHLCV record or one fetched
+				// moments after the roll is still filling in; letting it clear the mark would publish
+				// a short bucket as exact. Unstamped cold seeds are excluded by the same test.
+				if bar.FetchedAt > 0 && bar.RequestedAt > 0 &&
+					CandleMergeSource(bar.Source) == CandleMergeSourceRESTTotal &&
+					candle.IsAuthoritativeClosedTotal(bar, timeframeMs, now) {
+					if current.HasGap && !bar.HasGap {
+						s.metrics.incGapMarkCleared("confirmed_rest_read")
+					}
+					merged.HasGap = bar.HasGap
+					merged.GapKind = bar.GapKind
+					merged.Source = bar.Source
+					merged.FetchedAt = bar.FetchedAt
+					merged.RequestedAt = bar.RequestedAt
+				}
 				merged.LastUpdate = now
 				// A closed-bucket REST kline carries definitive order-flow totals; prefer it
 				// over a CVD-void row, while the > 0 gate avoids zeroing a live-rich one.
@@ -469,7 +500,9 @@ func (s *RedisStore) ReplaceCandle(ctx context.Context, exchange, marketType, sy
 	pipe := s.client.Pipeline()
 	pipe.ZRemRangeByScore(ctx, key, score, score)
 	pipe.ZAdd(ctx, key, redis.Z{Score: float64(candle.Timestamp), Member: payload})
-	// ReplaceCandle is used by reconnection_sync (backfill) — it does not apply a cap.
+	// Deliberately not capped: this path restores one bucket with no cold counterpart, and it is
+	// usually the oldest — exactly what a rank truncation would erase first. Growth is bounded by
+	// the recovery window, not by this writer.
 
 	tctx, cancel := context.WithTimeout(ctx, redisOpTimeoutV2)
 	_, err = pipe.Exec(tctx)
@@ -647,8 +680,42 @@ func (s *RedisStore) GetCandlesRange(_ context.Context, _, _, _, _ string, _, _ 
 // SYMBOL/TIMEFRAME TRACKING
 // ============================================================================
 
+// SetFleet records the subscribed symbols of one scope. An empty list is ignored: "no fleet known"
+// must keep the old behaviour rather than forbid everything.
+func (s *RedisStore) SetFleet(exchange, marketType string, symbols []string) {
+	if len(symbols) == 0 {
+		return
+	}
+	set := make(map[string]struct{}, len(symbols))
+	for _, symbol := range symbols {
+		set[symbol] = struct{}{}
+	}
+	s.fleetMu.Lock()
+	if s.fleet == nil {
+		s.fleet = make(map[string]map[string]struct{}, 4)
+	}
+	s.fleet[exchange+"|"+marketType] = set
+	s.fleetMu.Unlock()
+}
+
+// fleetAllows reports whether a symbol may be registered. An UNKNOWN scope allows the write: the
+// guard exists to stop a known outsider, never to invent a restriction from missing evidence.
+func (s *RedisStore) fleetAllows(exchange, marketType, symbol string) bool {
+	s.fleetMu.RLock()
+	defer s.fleetMu.RUnlock()
+	scoped, known := s.fleet[exchange+"|"+marketType]
+	if !known {
+		return true
+	}
+	_, allowed := scoped[symbol]
+	return allowed
+}
+
 // AddActiveSymbol records a symbol in its scope and invalidates the subscription cache.
 func (s *RedisStore) AddActiveSymbol(ctx context.Context, exchange, marketType, symbol string) error {
+	if !s.fleetAllows(exchange, marketType, symbol) {
+		return nil
+	}
 	key := activeSymbolsKeyV2(exchange, marketType)
 	tctx, cancel := ensureTimeout(ctx, redisDefaultOpTimeout)
 	err := s.client.SAdd(tctx, key, symbol).Err()
@@ -1016,6 +1083,7 @@ func mergeOpenCandleBySource(current, incoming candle.Candle, source CandleMerge
 		if incoming.AggregateMethod != "" {
 			snapMethod = incoming.AggregateMethod
 		}
+		gapMark, gapKind := candle.MergeGapMark(current, incoming)
 		return candle.Candle{
 			Timestamp:        incoming.Timestamp,
 			Open:             openMerged,
@@ -1031,7 +1099,8 @@ func mergeOpenCandleBySource(current, incoming candle.Candle, source CandleMerge
 			AggregateMethod:  snapMethod,
 			SideUnknownCount: incoming.SideUnknownCount,
 			LateTradeCount:   incoming.LateTradeCount,
-			HasGap:           current.HasGap || incoming.HasGap,
+			HasGap:           gapMark,
+			GapKind:          gapKind,
 		}
 	}
 
@@ -1064,7 +1133,7 @@ func mergeOpenCandleBySource(current, incoming candle.Candle, source CandleMerge
 	if incoming.AggregateMethod != "" {
 		aggregateMethod = incoming.AggregateMethod
 	}
-	hasGap := current.HasGap || incoming.HasGap
+	hasGap, gapKind := candle.MergeGapMark(current, incoming)
 
 	return candle.Candle{
 		Timestamp:  incoming.Timestamp,
@@ -1083,6 +1152,7 @@ func mergeOpenCandleBySource(current, incoming candle.Candle, source CandleMerge
 		SideUnknownCount: sideUnknownCount,
 		LateTradeCount:   lateTradeCount,
 		HasGap:           hasGap,
+		GapKind:          gapKind,
 	}
 }
 
@@ -1108,6 +1178,10 @@ func mergeClosedCandleBySource(current, incoming candle.Candle, source CandleMer
 	if takerBuy+takerSell <= 0 {
 		takerBuy, takerSell = current.TakerBuyVolume, current.TakerSellVolume
 	}
+	// A late, clean record must not erase a mark: mergeClosedCandleBySource is reached by a
+	// WS delta (AddStreamingCandlesBatch) as well as by authoritative sources, and the mark
+	// survives unless an authority settles it.
+	gapMark, gapKind := candle.MergeGapMark(current, incoming)
 
 	return candle.Candle{
 		Timestamp:  incoming.Timestamp,
@@ -1125,7 +1199,8 @@ func mergeClosedCandleBySource(current, incoming candle.Candle, source CandleMer
 		AggregateMethod:  incoming.AggregateMethod,
 		SideUnknownCount: incoming.SideUnknownCount,
 		LateTradeCount:   incoming.LateTradeCount,
-		HasGap:           incoming.HasGap,
+		HasGap:           gapMark,
+		GapKind:          gapKind,
 	}
 }
 

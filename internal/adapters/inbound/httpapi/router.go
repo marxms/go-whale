@@ -48,6 +48,19 @@ type ReadPorts struct {
 	// by the process's own registry; nil leaves the route unmounted rather than falling
 	// back to the default gatherer.
 	Metrics http.Handler
+	// RecoveryMarks and PendingRepairs are the two read sources of the sparse recovery
+	// projection. Both must be non-nil for /api/recovery/projection to be mounted: a
+	// half-wired projection would publish an empty fleet as a proven one.
+	RecoveryMarks  RecoveryMarkSource
+	PendingRepairs PendingRepairSource
+	// ReproofEngine and ReproofEnqueuer back POST /api/recovery/reproof. The route is always
+	// mounted; a missing port answers 503, so "not wired" is distinguishable from a wrong path.
+	ReproofEngine   ReproofEngine
+	ReproofEnqueuer ReproofEnqueuer
+	ReproofInline   ReproofInlineRunner
+	// MarketDataMetrics is the optional derivatives-handler observability port (zero value is a
+	// no-op, so tests building a router need not wire it).
+	MarketDataMetrics MarketDataMetrics
 }
 
 // MarginBracketProvider serves the tier-1 maintenance margin rate per catalog symbol for
@@ -118,6 +131,11 @@ func NewRouterWithMetricsAndLogger(
 		tfReg:             tfReg,
 		datetimeCache:     newRFC3339Cache(),
 		brackets:          brackets,
+		recoveryMarks:     ports.RecoveryMarks,
+		pendingRepairs:    ports.PendingRepairs,
+		reproofEngine:     ports.ReproofEngine,
+		reproofEnqueuer:   ports.ReproofEnqueuer,
+		reproofInline:     ports.ReproofInline,
 		log:               logger.OrDiscard(log),
 	}
 
@@ -137,12 +155,24 @@ func NewRouterWithMetricsAndLogger(
 		// Market data endpoints (derivatives)
 		if derivReader != nil {
 			mdHandler := NewMarketDataHandler(derivReader, derivBaselines, derivPrices, defaultExchange, defaultMarketType, tfReg, log).
+				WithMetrics(ports.MarketDataMetrics).
 				WithDerivativesWindow(derivWindow, durableTimeframes...)
 			r.Get("/api/batch/derivatives-series", mdHandler.GetBatchDerivativesSeries)
 		}
 
-		// Batch API — prices + volume24h for multiple symbols
+		// Batch API — prices + volume24h for multiple symbols, and one timeframe for many symbols.
 		r.Get("/api/batch/prices", handler.GetBatchPrices)
+		r.Get("/api/batch/timeseries", handler.GetBatchTimeseries)
+
+		// Sparse, read-only provenance projection. Mounted only when both read sources and
+		// the fleet catalog exist; a partial wiring would publish "no data" as healthy.
+		if ports.Symbols != nil && ports.RecoveryMarks != nil && ports.PendingRepairs != nil {
+			r.Get("/api/recovery/projection", handler.GetRecoveryProjection)
+		}
+
+		// Operator re-proof: exactly one targeted repair for a bucket the engine retains. The
+		// route is always mounted; a missing port answers 503 so "not wired" is not a 404.
+		r.Post("/api/recovery/reproof", handler.PostRecoveryReproof)
 	})
 
 	// Public routes (no auth)

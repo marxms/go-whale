@@ -17,8 +17,26 @@ import (
 func (a *App) buildRecovery(cfg config.Config, tfReg *candle.TimeframeRegistry) {
 	// Gap recovery (Task 4.1, 4.5, 4.6).
 	if cfg.CandleEngine.Enabled {
-		a.gapRecovery = recovery.NewManager(recovery.DefaultStorageWriter{Store: a.store}, recovery.DefaultWorkers, tfReg, a.log)
+		// THE REPAIR WRITES THROUGH THE ENGINE. A bucket the ring still holds is merged by
+		// ApplyRepair, which publishes the revision that carries the corrected value to the
+		// projection sinks; the store is only the destination for buckets outside the ring.
+		// Until both halves exist (engine disabled or store unavailable) the plain writer keeps
+		// the historical behavior.
+		var writer recovery.StorageWriter = recovery.DefaultStorageWriter{Store: a.store}
+		if a.candleEngine != nil && a.store != nil {
+			// The STORE is the CombinedStore, not the raw Redis store: its SeedWriter is the
+			// tiered store, so an out-of-ring repair still reaches the cold tier and a deep
+			// read can cross hot+cold. Wiring Redis directly would drop both.
+			writer = recovery.EngineStorageWriter{Engine: a.candleEngine, Store: a.store}
+		}
+		a.gapRecovery = recovery.NewManager(writer, recovery.DefaultWorkers, tfReg, a.log)
 		a.gapRecovery.SetMetrics(a.recoveryMetrics)
+		// A completeness gap is invisible to the staleness backstop: a current head hides
+		// a hole in the history. The monitor turns that gap into a bounded backfill.
+		if a.coldCompleteness != nil {
+			a.coldCompleteness.SetGapEnqueuer(a.gapRecovery)
+			a.coldCompleteness.SetSeedTracker(&a.seedTracker)
+		}
 		// The history adapter is injected here: recovery only knows the HistorySource
 		// port, so the venue adapter import stays in the composition root.
 		a.gapRecovery.SetClientPool(recovery.NewLazyClientPool(func(exchangeID string, marketType market.MarketType) (recovery.HistorySource, error) {

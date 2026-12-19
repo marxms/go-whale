@@ -105,3 +105,19 @@ func TestNoSyntheticWeeklyPointCanBeCollected(t *testing.T) {
 		t.Errorf("the 1w translation returned %v — without a refusal here, a weekly request reaches the API", err)
 	}
 }
+
+// TestDurableTimeframesCoarsestFirst pins the order the collection plan depends on. With the
+// registry order the daily seed was planned LAST in a cycle that takes hours, so the analyzer's
+// daily watermark stayed behind and latched indicator_stale for the whole cycle.
+func TestDurableTimeframesCoarsestFirst(t *testing.T) {
+	got := DurableTimeframes([]string{"5m", "15m", "30m", "1h", "2h", "4h", "1d", "1w"})
+	want := []string{"1d", "4h", "2h", "1h", "30m", "15m", "5m"}
+	if len(got) != len(want) {
+		t.Fatalf("timeframes = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("timeframes = %v, want coarsest first %v", got, want)
+		}
+	}
+}

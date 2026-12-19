@@ -37,7 +37,7 @@ func TestFoldPreservesListingParentWhenListingIsUnproven(t *testing.T) {
 			Timestamp: candle.BucketTimestamp(ts, "1d"),
 			Open:      10, High: 12, Low: 9, Close: 11,
 			Volume: 100, TakerBuyVolume: 60, TakerSellVolume: 40,
-			Source: string(redisstore.CandleMergeSourceWSKline),
+			Source: string(redisstore.CandleMergeSourceWSKline), Final: true,
 		})
 	}
 
@@ -77,6 +77,7 @@ func TestFoldWeeklyParentWithProvenMidweekListing(t *testing.T) {
 	for i := 3; i < 7; i++ {
 		child := parent
 		child.Timestamp, child.Volume, child.Source = weekOpen+int64(i)*day, 100, string(redisstore.CandleMergeSourceWSKline)
+		child.Final = true
 		ce.UpdateCandle(ex, mt, sym, "1d", child)
 	}
 	ce.FoldUp(ex, mt, sym, "1d", weekOpen+3*day)
@@ -101,12 +102,12 @@ func TestFoldStillBlocksOnAGenuineHoleInsideHistory(t *testing.T) {
 	// 1h = 2 x 30m. Write the FIRST 30m child and leave the second absent although it has started.
 	ce.UpdateCandle(ex, mt, sym, "30m", candle.Candle{
 		Timestamp: base, Open: 10, High: 12, Low: 9, Close: 11,
-		Volume: 100, Source: string(redisstore.CandleMergeSourceWSKline),
+		Volume: 100, Source: string(redisstore.CandleMergeSourceWSKline), Final: true,
 	})
 	// A later 30m bucket exists, so `base+halfHour` is inside history, not before it.
 	ce.UpdateCandle(ex, mt, sym, "30m", candle.Candle{
 		Timestamp: base + 2*halfHour, Open: 10, High: 12, Low: 9, Close: 11,
-		Volume: 100, Source: string(redisstore.CandleMergeSourceWSKline),
+		Volume: 100, Source: string(redisstore.CandleMergeSourceWSKline), Final: true,
 	})
 
 	ce.FoldUp(ex, mt, sym, "30m", base)
@@ -179,7 +180,7 @@ func TestFoldProceedsOnceTheParentIsSeeded(t *testing.T) {
 		ce.UpdateCandle(ex, mt, sym, "5m", candle.Candle{
 			Timestamp: fifteenTS + int64(i)*fiveMin, Open: 10, High: 12, Low: 9, Close: 11,
 			Volume: 100, TakerBuyVolume: 60, TakerSellVolume: 40,
-			Source: string(redisstore.CandleMergeSourceWSKline),
+			Source: string(redisstore.CandleMergeSourceWSKline), Final: true,
 		})
 	}
 

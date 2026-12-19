@@ -29,13 +29,17 @@ func (*targetedRetryRecorder) Stop()                               {}
 
 type targetedWriter struct {
 	*recordingWriter
-	target    int64
-	persisted bool
-	dropWrite bool
-	keepOld   bool
-	stored    candle.Candle
-	writeErr  error
-	queries   [][2]int64
+	target       int64
+	persisted    bool
+	dropWrite    bool
+	keepOld      bool
+	stored       candle.Candle
+	writeErr     error
+	queries      [][2]int64
+	readSequence []candle.Candle
+	readIndex    int
+	readErr      error
+	onQuery      func()
 }
 
 type boundedSeedWriter struct {
@@ -60,6 +64,27 @@ func (w *targetedWriter) SeedCandlesBatch(_ context.Context, _, _, _, _ string, 
 
 func (w *targetedWriter) GetCandlesByScoreRange(_ context.Context, _, _, _, _ string, from, to int64) ([]candle.Candle, error) {
 	w.queries = append(w.queries, [2]int64{from, to})
+	if w.onQuery != nil {
+		w.onQuery()
+	}
+	if w.readErr != nil {
+		return nil, w.readErr
+	}
+	if len(w.readSequence) > 0 {
+		if from <= w.target && w.target <= to {
+			idx := w.readIndex
+			if idx >= len(w.readSequence) {
+				idx = len(w.readSequence) - 1
+			}
+			w.readIndex++
+			c := w.readSequence[idx]
+			if c.Timestamp == 0 {
+				return nil, nil
+			}
+			return []candle.Candle{c}, nil
+		}
+		return nil, nil
+	}
 	if w.persisted && from <= w.target && w.target <= to {
 		return []candle.Candle{w.stored}, nil
 	}
@@ -171,6 +196,172 @@ func TestProcess_TargetedValidationOnlyChecksTarget(t *testing.T) {
 				t.Errorf("targeted validation queries = %v, want exact range [%d,%d]", w.queries, target, target)
 			}
 		})
+	}
+}
+
+func TestProcess_TargetedReadbackTransientMismatchDoesNotRetry(t *testing.T) {
+	const tf = "1m"
+	target := candle.BucketTimestamp(time.Now().Add(-time.Hour).UnixMilli(), tf)
+	incoming := candle.Candle{Timestamp: target, Open: 10, High: 12, Low: 9, Close: 11, Volume: 8}
+	older := incoming
+	older.Volume = 7
+	w := &targetedWriter{
+		recordingWriter: newRecordingWriter(),
+		target:          target,
+		persisted:       true,
+		keepOld:         true,
+		stored:          incoming,
+		readSequence:    []candle.Candle{older, older, incoming},
+	}
+	m := newTestManager(fakeFiller{historical: []candle.Candle{incoming}}, w, nil)
+	m.validator = suffixHoleValidator{}
+	retries := &targetedRetryRecorder{}
+	m.retry = retries
+	m.readbackBackoff = []time.Duration{0, time.Millisecond, time.Millisecond}
+
+	m.process(t.Context(), 0, RecoveryJob{
+		ExchangeID: "binance", MarketType: "future", Symbol: "BTC/USDT",
+		TargetedTimeframe: tf, TargetedBucket: target,
+	})
+
+	if len(retries.jobs) != 0 {
+		t.Fatalf("transient stale readback scheduled retry: %+v", retries.jobs)
+	}
+	if len(w.queries) != 3 {
+		t.Fatalf("readback queries = %d, want 3 (old, old, new)", len(w.queries))
+	}
+	for _, q := range w.queries {
+		if q != [2]int64{target, target} {
+			t.Fatalf("readback query range = %v, want [%d,%d]", q, target, target)
+		}
+	}
+}
+
+func TestProcess_TargetedReadbackPersistentMismatchRetries(t *testing.T) {
+	const tf = "1m"
+	target := candle.BucketTimestamp(time.Now().Add(-time.Hour).UnixMilli(), tf)
+	incoming := candle.Candle{Timestamp: target, Open: 10, High: 12, Low: 9, Close: 11, Volume: 8}
+	older := incoming
+	older.Volume = 7
+	w := &targetedWriter{
+		recordingWriter: newRecordingWriter(),
+		target:          target,
+		persisted:       true,
+		keepOld:         true,
+		stored:          incoming,
+		readSequence:    []candle.Candle{older},
+	}
+	m := newTestManager(fakeFiller{historical: []candle.Candle{incoming}}, w, nil)
+	m.validator = suffixHoleValidator{}
+	retries := &targetedRetryRecorder{}
+	m.retry = retries
+	m.readbackBackoff = []time.Duration{0, time.Millisecond, time.Millisecond}
+
+	m.process(t.Context(), 0, RecoveryJob{
+		ExchangeID: "binance", MarketType: "future", Symbol: "BTC/USDT",
+		TargetedTimeframe: tf, TargetedBucket: target,
+	})
+
+	if len(retries.jobs) != 1 {
+		t.Fatalf("persistent mismatch retries = %d, want 1", len(retries.jobs))
+	}
+	if len(w.queries) != 3 {
+		t.Fatalf("readback queries = %d, want 3 attempts", len(w.queries))
+	}
+}
+
+func TestReadTargetedCandle_HonorsContextCancelDuringBackoff(t *testing.T) {
+	const tf = "1m"
+	target := candle.BucketTimestamp(time.Now().Add(-time.Hour).UnixMilli(), tf)
+	incoming := candle.Candle{Timestamp: target, Open: 10, High: 12, Low: 9, Close: 11, Volume: 8}
+	older := incoming
+	older.Volume = 7
+	queried := make(chan struct{}, 4)
+	w := &targetedWriter{
+		recordingWriter: newRecordingWriter(),
+		target:          target,
+		persisted:       true,
+		keepOld:         true,
+		stored:          older,
+		readSequence:    []candle.Candle{older},
+		onQuery: func() {
+			select {
+			case queried <- struct{}{}:
+			default:
+			}
+		},
+	}
+	m := newTestManager(fakeFiller{}, w, nil)
+	m.readbackBackoff = []time.Duration{0, time.Hour}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := m.readTargetedCandle(ctx, "binance", "future", "BTC/USDT", tf, target, incoming, true, true)
+		done <- err
+	}()
+
+	select {
+	case <-queried:
+	case <-time.After(2 * time.Second):
+		t.Fatal("readback never issued the first query")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("readback error = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("readback ignored context cancellation during backoff")
+	}
+	if len(w.queries) != 1 {
+		t.Fatalf("readback continued after cancel: queries=%d", len(w.queries))
+	}
+}
+
+func TestReadTargetedCandle_NoPollReturnsSingleRead(t *testing.T) {
+	const tf = "1m"
+	target := candle.BucketTimestamp(time.Now().Add(-time.Hour).UnixMilli(), tf)
+	incoming := candle.Candle{Timestamp: target, Open: 10, High: 12, Low: 9, Close: 11, Volume: 8}
+	older := incoming
+	older.Volume = 7
+	w := &targetedWriter{
+		recordingWriter: newRecordingWriter(),
+		target:          target,
+		readSequence:    []candle.Candle{older},
+	}
+	m := newTestManager(fakeFiller{}, w, nil)
+	m.readbackBackoff = []time.Duration{0, time.Hour}
+
+	stored, matches, err := m.readTargetedCandle(context.Background(), "binance", "future", "BTC/USDT", tf, target, incoming, true, false)
+	if err != nil {
+		t.Fatalf("readTargetedCandle error=%v", err)
+	}
+	if matches || len(stored) != 1 || len(w.queries) != 1 {
+		t.Fatalf("poll=false read twice or matched unexpectedly: matches=%v stored=%+v queries=%d", matches, stored, len(w.queries))
+	}
+}
+
+func TestReadTargetedCandle_QueryErrorStopsPolling(t *testing.T) {
+	const tf = "1m"
+	target := candle.BucketTimestamp(time.Now().Add(-time.Hour).UnixMilli(), tf)
+	incoming := candle.Candle{Timestamp: target, Open: 10, High: 12, Low: 9, Close: 11, Volume: 8}
+	w := &targetedWriter{
+		recordingWriter: newRecordingWriter(),
+		target:          target,
+		readErr:         errors.New("readback failed"),
+	}
+	m := newTestManager(fakeFiller{}, w, nil)
+	m.readbackBackoff = []time.Duration{0, time.Hour}
+
+	_, matches, err := m.readTargetedCandle(context.Background(), "binance", "future", "BTC/USDT", tf, target, incoming, true, true)
+	if err == nil || matches {
+		t.Fatalf("query error not returned: matches=%v err=%v", matches, err)
+	}
+	if len(w.queries) != 1 {
+		t.Fatalf("readback kept polling after query error: queries=%d", len(w.queries))
 	}
 }
 
@@ -286,6 +477,74 @@ func TestProcess_TargetedBucketReachesTheFiller(t *testing.T) {
 	}
 	if req.SinceMs != candle.BucketTimestamp(target, tf) {
 		t.Errorf("SinceMs = %d, want %d", req.SinceMs, candle.BucketTimestamp(target, tf))
+	}
+}
+
+// TestEnqueueConfirmation_OneReadPerBucketAndSettled pins the bound on the confirming read: one
+// per marked bucket per episode, and never sooner than the settle delay so its REQUEST starts
+// after the first response arrived. A duplicate or overlapping request cannot clear the mark.
+func TestEnqueueConfirmation_OneReadPerBucketAndSettled(t *testing.T) {
+	t.Parallel()
+
+	m := NewManager(nil, 0, nil)
+	const bucket = int64(1_790_000_100_000)
+
+	m.EnqueueConfirmation("binance", "future", "BTC/USDT", "5m", bucket)
+	m.EnqueueConfirmation("binance", "future", "BTC/USDT", "5m", bucket)
+	if got := m.Stats().Enqueued; got != 1 {
+		t.Fatalf("same bucket enqueued %d confirmation reads, want 1 — the read must be bounded", got)
+	}
+
+	select {
+	case job := <-m.queue.ReadPriority():
+		if !job.Confirmation || job.TargetedBucket != bucket || job.TargetedTimeframe != "5m" {
+			t.Fatalf("confirmation job = %+v, want a targeted read of %d on 5m", job, bucket)
+		}
+		if job.Delay < TargetedSettleDelay {
+			t.Fatalf("confirmation delay = %v, want at least %v: a request that starts before the "+
+				"first response is not independent and cannot clear the mark", job.Delay, TargetedSettleDelay)
+		}
+		if !job.Priority {
+			t.Fatal("EnqueueConfirmation did not mark the read as priority")
+		}
+	default:
+		t.Fatal("confirmation read was not enqueued on the priority lane")
+	}
+
+	m.EnqueueConfirmation("binance", "future", "BTC/USDT", "5m", bucket+300_000)
+	if got := m.Stats().Enqueued; got != 2 {
+		t.Fatalf("a different bucket was suppressed: enqueued=%d, want 2", got)
+	}
+}
+
+// TestProcess_ConfirmationReadIsExactAndNeverRetried proves the confirming read stays a single
+// exact fetch. A targeted job normally retries when the exchange returns no target, but repeating
+// a confirmation is a THIRD read: it both breaks the bound and turns a mismatch into an endless
+// series of independent requests.
+func TestProcess_ConfirmationReadIsExactAndNeverRetried(t *testing.T) {
+	t.Parallel()
+
+	const tf = "1m"
+	target := candle.BucketTimestamp(time.Now().Add(-time.Hour).UnixMilli(), tf)
+	f := &capturingFiller{}
+	retries := &targetedRetryRecorder{}
+	m := newTestManager(f, newRecordingWriter(), nil)
+	m.retry = retries
+
+	m.process(t.Context(), 0, RecoveryJob{
+		ExchangeID: "binance", MarketType: "future", Symbol: "BTC/USDT",
+		TargetedTimeframe: tf, TargetedBucket: target, Confirmation: true,
+	})
+
+	if len(f.got) != 1 {
+		t.Fatalf("confirmation issued %d fills, want exactly 1", len(f.got))
+	}
+	req := f.got[0]
+	if req.Timeframe != tf || req.GapStart != target || req.UntilMs != target {
+		t.Errorf("confirmation request = %+v, want timeframe %s and exact interval [%d,%d]", req, tf, target, target)
+	}
+	if len(retries.jobs) != 0 {
+		t.Fatalf("confirmation scheduled %d retries, want none — a repeated read is a third read", len(retries.jobs))
 	}
 }
 
