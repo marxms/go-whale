@@ -8,8 +8,9 @@ import (
 )
 
 type targetedRepair struct {
-	symbol string
-	bucket int64
+	symbol    string
+	timeframe string
+	bucket    int64
 }
 
 type batchRepair struct {
@@ -20,6 +21,7 @@ type batchRepair struct {
 
 type recordingRepairer struct {
 	targeted []targetedRepair
+	boot     []targetedRepair
 	batches  []batchRepair
 }
 
@@ -27,8 +29,12 @@ func (r *recordingRepairer) EnqueueBatch(exchangeID, marketType string, symbols 
 	r.batches = append(r.batches, batchRepair{exchangeID, marketType, symbols, since, until})
 }
 
-func (r *recordingRepairer) EnqueueTargetedBucket(_, _, symbol, _ string, bucketOpenTime int64) {
-	r.targeted = append(r.targeted, targetedRepair{symbol, bucketOpenTime})
+func (r *recordingRepairer) EnqueueTargetedBucket(_, _, symbol, timeframe string, bucketOpenTime int64) {
+	r.targeted = append(r.targeted, targetedRepair{symbol, timeframe, bucketOpenTime})
+}
+
+func (r *recordingRepairer) EnqueueBootBucketSettle(_, _, symbol, timeframe string, bucketOpenTime int64) {
+	r.boot = append(r.boot, targetedRepair{symbol, timeframe, bucketOpenTime})
 }
 
 type countingRepairMetrics struct {
@@ -39,6 +45,27 @@ type countingRepairMetrics struct {
 func (m *countingRepairMetrics) IncBootBucketSettle(_, _, _ string) { m.bootSettle++ }
 func (m *countingRepairMetrics) IncGappedBucketRepair(_, _, _ string) {
 	m.gappedRepair++
+}
+
+func TestBootBucket_UsesSharedClosedReadMethod(t *testing.T) {
+	t.Parallel()
+
+	const step = int64(5 * 60 * 1000)
+	key := CompositeKey{Exchange: "binance", MarketType: "future", Symbol: "ADA/USDT", Timeframe: "5m"}
+	base := int64(1_700_000_000_000) / step * step
+	tracker := NewContinuityTracker(time.UnixMilli(base+90_000), nil)
+	orch := &recordingRepairer{}
+
+	tracker.Observe(orch, key, candle.Candle{Timestamp: base})
+	if len(orch.boot) != 1 || len(orch.targeted) != 0 {
+		t.Fatalf("boot=%+v targeted=%+v, want only EnqueueBootBucketSettle", orch.boot, orch.targeted)
+	}
+
+	// A HasGap close still uses the ordinary targeted path.
+	tracker.Observe(orch, key, candle.Candle{Timestamp: base + step, HasGap: true})
+	if len(orch.boot) != 1 || len(orch.targeted) != 1 {
+		t.Fatalf("boot=%+v targeted=%+v, want gap via EnqueueTargetedBucket", orch.boot, orch.targeted)
+	}
 }
 
 func TestBootBucket_IsSettledByTheExchangeWhenItCloses(t *testing.T) {
@@ -54,15 +81,15 @@ func TestBootBucket_IsSettledByTheExchangeWhenItCloses(t *testing.T) {
 
 	// A close for the bucket BEFORE the boot bucket — the seed's ordering produces it first.
 	tracker.Observe(orch, key, candle.Candle{Timestamp: base - step})
-	if len(orch.targeted) != 0 {
-		t.Fatalf("the bucket BEFORE the boot bucket was settled (%+v)", orch.targeted)
+	if len(orch.boot) != 0 {
+		t.Fatalf("the bucket BEFORE the boot bucket was settled (%+v)", orch.boot)
 	}
 
 	tracker.Observe(orch, key, candle.Candle{Timestamp: base})
-	if len(orch.targeted) != 1 {
-		t.Fatalf("enqueued %d settle requests for the boot bucket, want exactly 1", len(orch.targeted))
+	if len(orch.boot) != 1 {
+		t.Fatalf("enqueued %d settle requests for the boot bucket, want exactly 1", len(orch.boot))
 	}
-	got := orch.targeted[0]
+	got := orch.boot[0]
 	if got.symbol != key.Symbol || got.bucket != base {
 		t.Errorf("settled %q bucket %d, want %q bucket %d", got.symbol, got.bucket, key.Symbol, base)
 	}
@@ -82,8 +109,8 @@ func TestBootBucket_SettlesExactlyOncePerKey(t *testing.T) {
 		tracker.Observe(orch, key, candle.Candle{Timestamp: base + int64(i)*step})
 	}
 
-	if len(orch.targeted) != 1 {
-		t.Errorf("enqueued %d times, want exactly 1", len(orch.targeted))
+	if len(orch.boot) != 1 {
+		t.Errorf("enqueued %d times, want exactly 1", len(orch.boot))
 	}
 }
 
@@ -100,8 +127,8 @@ func TestBootBucket_GapDetectionStillWorks(t *testing.T) {
 	tracker.Observe(orch, key, candle.Candle{Timestamp: base})          // boot settle
 	tracker.Observe(orch, key, candle.Candle{Timestamp: base + 4*step}) // 3-bucket gap
 
-	if len(orch.targeted) != 1 || len(orch.batches) != 1 {
-		t.Fatalf("targeted=%d batch=%d, want 1 settle + 1 gap", len(orch.targeted), len(orch.batches))
+	if len(orch.boot) != 1 || len(orch.targeted) != 0 || len(orch.batches) != 1 {
+		t.Fatalf("boot=%+v targeted=%+v batch=%+v, want 1 boot settle + 1 bulk gap", orch.boot, orch.targeted, orch.batches)
 	}
 	gap := orch.batches[0]
 	if gap.since.UnixMilli() != base+step || gap.until.UnixMilli() != base+4*step {
@@ -157,7 +184,8 @@ func TestCompleteBucket_AsksForNothing(t *testing.T) {
 
 // TestOpenTimeContinuity_EnqueuesMissingRange verifies a TARGETED backfill only when
 // a closed candle's open-time is not contiguous with the previously-seen close for
-// the same key, and only for the missing range and that single symbol.
+// the same key: small gaps repair the missing buckets on THAT timeframe; a large gap
+// beyond maxContinuityTargetedBuckets falls back to the bounded bulk batch.
 func TestOpenTimeContinuity_EnqueuesMissingRange(t *testing.T) {
 	const tf = "5m"
 	intervalMs := candle.ParseTimeframeToSeconds(tf) * 1000 // 300_000
@@ -166,31 +194,35 @@ func TestOpenTimeContinuity_EnqueuesMissingRange(t *testing.T) {
 
 	key := CompositeKey{Exchange: "binance", MarketType: "future", Symbol: "BTC/USDT", Timeframe: tf}
 
+	largeClosed := base + (maxContinuityTargetedBuckets+4)*intervalMs
 	tests := []struct {
-		name        string
-		closes      []int64
-		wantCalls   int
-		wantSince   int64
-		wantUntil   int64
-		wantSymbols []string
+		name         string
+		closes       []int64
+		wantTargeted []int64
+		wantBatch    bool
+		wantSince    int64
+		wantUntil    int64
 	}{
-		{name: "first close alone is not a gap", closes: []int64{base}, wantCalls: 0},
-		{name: "contiguous sequence enqueues nothing", closes: []int64{base, base + intervalMs, base + 2*intervalMs}, wantCalls: 0},
+		{name: "first close alone is not a gap", closes: []int64{base}},
+		{name: "contiguous sequence enqueues nothing", closes: []int64{base, base + intervalMs, base + 2*intervalMs}},
 		{
-			name:        "one missing bucket enqueues exactly the missing range",
-			closes:      []int64{base, base + 2*intervalMs},
-			wantCalls:   1,
-			wantSince:   base + intervalMs,
-			wantUntil:   base + 2*intervalMs,
-			wantSymbols: []string{"BTC/USDT"},
+			name:         "one missing bucket targets exactly that bucket",
+			closes:       []int64{base, base + 2*intervalMs},
+			wantTargeted: []int64{base + intervalMs},
 		},
 		{
-			name:        "multi-bucket gap enqueues the whole missing range only",
-			closes:      []int64{base, base + 3*intervalMs},
-			wantCalls:   1,
-			wantSince:   base + intervalMs,
-			wantUntil:   base + 3*intervalMs,
-			wantSymbols: []string{"BTC/USDT"},
+			name:      "multi-bucket gap falls back to batch",
+			closes:    []int64{base, base + 3*intervalMs},
+			wantBatch: true,
+			wantSince: base + intervalMs,
+			wantUntil: base + 3*intervalMs,
+		},
+		{
+			name:      "large gap falls back to batch",
+			closes:    []int64{base, largeClosed},
+			wantBatch: true,
+			wantSince: base + intervalMs,
+			wantUntil: largeClosed,
 		},
 	}
 
@@ -203,26 +235,59 @@ func TestOpenTimeContinuity_EnqueuesMissingRange(t *testing.T) {
 				tracker.Observe(fake, key, candle.Candle{Timestamp: openTime})
 			}
 
-			if len(fake.batches) != tt.wantCalls {
-				t.Fatalf("EnqueueBatch calls = %d, want %d (%+v)", len(fake.batches), tt.wantCalls, fake.batches)
+			if len(fake.targeted) != len(tt.wantTargeted) {
+				t.Fatalf("targeted = %+v, want %d buckets", fake.targeted, len(tt.wantTargeted))
 			}
-			if tt.wantCalls == 0 {
-				return
+			for i, want := range tt.wantTargeted {
+				got := fake.targeted[i]
+				if got.bucket != want || got.timeframe != tf || got.symbol != "BTC/USDT" {
+					t.Errorf("targeted[%d]=%+v, want BTC/USDT %s bucket %d", i, got, tf, want)
+				}
 			}
-			c := fake.batches[0]
-			if c.exchangeID != key.Exchange || c.marketType != key.MarketType {
-				t.Errorf("scope = %s:%s, want %s:%s", c.exchangeID, c.marketType, key.Exchange, key.MarketType)
-			}
-			if !sameStringSet(c.symbols, tt.wantSymbols) {
-				t.Errorf("symbols = %v, want %v", c.symbols, tt.wantSymbols)
-			}
-			if c.since.UnixMilli() != tt.wantSince {
-				t.Errorf("since = %d, want %d", c.since.UnixMilli(), tt.wantSince)
-			}
-			if c.until.UnixMilli() != tt.wantUntil {
-				t.Errorf("until = %d, want %d", c.until.UnixMilli(), tt.wantUntil)
+			if tt.wantBatch {
+				if len(fake.batches) != 1 {
+					t.Fatalf("EnqueueBatch calls = %d, want 1 (%+v)", len(fake.batches), fake.batches)
+				}
+				c := fake.batches[0]
+				if c.exchangeID != key.Exchange || c.marketType != key.MarketType {
+					t.Errorf("scope = %s:%s, want %s:%s", c.exchangeID, c.marketType, key.Exchange, key.MarketType)
+				}
+				if !sameStringSet(c.symbols, []string{"BTC/USDT"}) {
+					t.Errorf("symbols = %v, want [BTC/USDT]", c.symbols)
+				}
+				if c.since.UnixMilli() != tt.wantSince || c.until.UnixMilli() != tt.wantUntil {
+					t.Errorf("window [%d,%d], want [%d,%d]", c.since.UnixMilli(), c.until.UnixMilli(), tt.wantSince, tt.wantUntil)
+				}
+			} else if len(fake.batches) != 0 {
+				t.Fatalf("small gap used batch: %+v", fake.batches)
 			}
 		})
+	}
+}
+
+// TestContinuityGap_ScopedToClosingTimeframe asserts a single missing bucket enqueues one
+// targeted repair on the closing timeframe, never a bulk batch that walks every timeframe.
+func TestContinuityGap_ScopedToClosingTimeframe(t *testing.T) {
+	t.Parallel()
+
+	const tf = "30m"
+	step := candle.ParseTimeframeToSeconds(tf) * 1000
+	base := int64(1_700_000_000_000) / step * step
+	key := CompositeKey{Exchange: "binance", MarketType: "future", Symbol: "TSLL/USDT", Timeframe: tf}
+	tracker := NewContinuityTracker(time.Time{}, nil)
+	orch := &recordingRepairer{}
+
+	tracker.Observe(orch, key, candle.Candle{Timestamp: base})
+	tracker.Observe(orch, key, candle.Candle{Timestamp: base + 2*step})
+
+	if len(orch.batches) != 0 {
+		t.Fatalf("30m gap used bulk batch (%d timeframes fan-out): %+v", len(orch.batches), orch.batches)
+	}
+	if len(orch.targeted) != 1 {
+		t.Fatalf("targeted=%+v, want exactly one 30m bucket", orch.targeted)
+	}
+	if got := orch.targeted[0]; got.symbol != "TSLL/USDT" || got.timeframe != tf || got.bucket != base+step {
+		t.Fatalf("targeted=%+v, want TSLL/USDT 30m bucket %d", got, base+step)
 	}
 }
 
@@ -244,24 +309,21 @@ func TestOpenTimeContinuity_PerKeyIsolation(t *testing.T) {
 	tracker.Observe(fake, eth, candle.Candle{Timestamp: base})
 	tracker.Observe(fake, btc, candle.Candle{Timestamp: base + intervalMs})
 	tracker.Observe(fake, eth, candle.Candle{Timestamp: base + intervalMs})
-	if len(fake.batches) != 0 {
-		t.Fatalf("contiguous interleaved streams must not enqueue, got %+v", fake.batches)
+	if len(fake.batches) != 0 || len(fake.targeted) != 0 {
+		t.Fatalf("contiguous interleaved streams must not enqueue, got targeted=%+v batches=%+v", fake.targeted, fake.batches)
 	}
 
 	tracker.Observe(fake, btc, candle.Candle{Timestamp: base + 2*intervalMs})
 	tracker.Observe(fake, eth, candle.Candle{Timestamp: base + 3*intervalMs})
 
-	if len(fake.batches) != 1 {
-		t.Fatalf("expected exactly 1 enqueue (ETH gap only), got %d (%+v)", len(fake.batches), fake.batches)
+	if len(fake.batches) != 0 {
+		t.Fatalf("small gap used batch: %+v", fake.batches)
 	}
-	if !sameStringSet(fake.batches[0].symbols, []string{"ETH/USDT"}) {
-		t.Errorf("symbols = %v, want only ETH/USDT", fake.batches[0].symbols)
+	if len(fake.targeted) != 1 {
+		t.Fatalf("expected exactly 1 targeted enqueue (ETH gap only), got %+v", fake.targeted)
 	}
-	if fake.batches[0].since.UnixMilli() != base+2*intervalMs {
-		t.Errorf("since = %d, want %d", fake.batches[0].since.UnixMilli(), base+2*intervalMs)
-	}
-	if fake.batches[0].until.UnixMilli() != base+3*intervalMs {
-		t.Errorf("until = %d, want %d", fake.batches[0].until.UnixMilli(), base+3*intervalMs)
+	if fake.targeted[0].symbol != "ETH/USDT" || fake.targeted[0].bucket != base+2*intervalMs || fake.targeted[0].timeframe != tf {
+		t.Errorf("targeted = %+v, want ETH/USDT %s bucket %d", fake.targeted[0], tf, base+2*intervalMs)
 	}
 }
 

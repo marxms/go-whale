@@ -7,30 +7,22 @@ import (
 	"github.com/marxms/go-whale/internal/candle"
 )
 
-// ContinuityTracker detects a missing open-time bucket in the closed-candle stream
-// and asks for a targeted backfill of only the missing range for that single
-// symbol/timeframe.
+// ContinuityTracker detects a missing open-time bucket in the closed-candle stream and
+// asks for a targeted repair of only the missing range.
 //
-// Landmine #1 (buffer ordering): at OnCandleClose time the just-closed candle is
-// already the latest entry in the engine's in-memory buffer, so
-// CandleEngine.GetLatestTimestamp would return the closed candle's OWN open-time
-// (buffer hit) and never see a gap. We therefore compare against the last open-time
-// the ingest layer actually OBSERVED close for this key — maintained here. A missing
-// bucket in the close stream is exactly a candle that was finalized-but-skipped
-// (pre-persistence loss), independent of buffer/persist ordering.
+// The gap is measured against the last open-time the ingest layer OBSERVED close, not
+// against the engine buffer: at OnCandleClose the just-closed candle is already the latest
+// buffer entry, so GetLatestTimestamp returns the closed candle itself and never sees a gap.
 //
-// The timeframe interval is derived from the candle's timeframe via
-// candle.ParseTimeframeToSeconds, never hardcoded.
-//
-// Idempotency / no double-fire: the first close for a key (lastClosed == 0) and any
-// contiguous close are no-ops. On a real gap the missing range is handed to the
-// repair sink — no new queue, job type, or detector.
+// The first close for a key and contiguous closes are no-ops; the timeframe interval comes
+// from the candle's own timeframe, never a hardcoded constant.
 
 // BucketRepairer is the repair capability the tracker needs. *recovery.Manager
 // satisfies it; the interface is declared here so this package does not import the
 // recovery orchestration.
 type BucketRepairer interface {
 	EnqueueTargetedBucket(exchangeID, marketType, symbol, timeframe string, timestamp int64)
+	EnqueueBootBucketSettle(exchangeID, marketType, symbol, timeframe string, timestamp int64)
 	EnqueueBatch(exchangeID, marketType string, symbols []string, since, until time.Time)
 }
 
@@ -39,6 +31,10 @@ type RepairMetrics interface {
 	IncBootBucketSettle(exchange, marketType, timeframe string)
 	IncGappedBucketRepair(exchange, marketType, timeframe string)
 }
+
+// maxContinuityTargetedBuckets is the largest continuity gap repaired bucket-by-bucket;
+// larger holes use the bulk EnqueueBatch path (bounded against targeted-channel overflow).
+const maxContinuityTargetedBuckets = 1
 
 // ContinuityTracker holds the per-key last-closed open-time baseline.
 type ContinuityTracker struct {
@@ -73,26 +69,18 @@ func (t *ContinuityTracker) Observe(orch BucketRepairer, key CompositeKey, close
 	t.lastClosed[key] = closed.Timestamp
 	t.mu.Unlock()
 
-	// THE BUCKET THAT WAS OPEN WHEN THIS PROCESS STARTED — named directly, not inferred.
-	//
-	// It is the one bucket the system cannot assemble correctly: built from a REST
-	// snapshot covering [bucketStart, T_fetch] combined with a live stream that began
-	// delivering at some other instant, reconciled by MAX. A proxy that can drift onto
-	// a neighboring bucket is not a trigger, it is a coincidence.
+	// The bucket that was open when this process started cannot be assembled correctly from
+	// a REST snapshot plus a live stream, so it is settled once when it closes. It can also
+	// be the far side of a gap, so this does not return.
 	if !t.bootAt.IsZero() && closed.Timestamp == candle.BucketTimestamp(t.bootAt.UnixMilli(), key.Timeframe) {
 		if orch != nil {
 			t.incBootBucketSettle(key)
-			// EnqueueTargetedBucket, not EnqueueBatch: a batch re-derives its window from
-			// the ring head, which is at or past the present and can never reach a bucket
-			// that has already closed.
-			orch.EnqueueTargetedBucket(key.Exchange, key.MarketType, key.Symbol, key.Timeframe, closed.Timestamp)
+			orch.EnqueueBootBucketSettle(key.Exchange, key.MarketType, key.Symbol, key.Timeframe, closed.Timestamp)
 		}
-		// Deliberately NOT returning: a boot bucket can also be the far side of a gap.
 	}
 
-	// A BUCKET WHOSE LIVE TAPE ARRIVED INCOMPLETE — the same remedy, for a hole INSIDE
-	// a bucket rather than a whole bucket missing. HasGap is raised by the ingest path
-	// when the exchange's consecutive trade ids come up short.
+	// A bucket whose live tape arrived incomplete (consecutive trade ids came up short
+	// upstream) gets the same targeted repair.
 	if closed.HasGap && orch != nil {
 		t.incGappedBucketRepair(key)
 		orch.EnqueueTargetedBucket(key.Exchange, key.MarketType, key.Symbol, key.Timeframe, closed.Timestamp)
@@ -110,6 +98,11 @@ func (t *ContinuityTracker) Observe(orch BucketRepairer, key CompositeKey, close
 		return
 	}
 
+	missing := (closed.Timestamp - lastClosed - intervalMs) / intervalMs
+	if missing <= maxContinuityTargetedBuckets {
+		orch.EnqueueTargetedBucket(key.Exchange, key.MarketType, key.Symbol, key.Timeframe, lastClosed+intervalMs)
+		return
+	}
 	since := time.UnixMilli(lastClosed + intervalMs)
 	until := time.UnixMilli(closed.Timestamp)
 	orch.EnqueueBatch(key.Exchange, key.MarketType, []string{key.Symbol}, since, until)
