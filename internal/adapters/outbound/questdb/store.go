@@ -956,6 +956,25 @@ func lastClosedBucketMs(nowMs int64, timeframe string, tfMs int64) int64 {
 	return nowMs - nowMs%tfMs - tfMs
 }
 
+// coldCompletenessTailSettle defers the most recently closed bucket until the cold writer's
+// asynchronous flush can land it; otherwise a scan right after a boundary reports the
+// in-flight bucket as a gap.
+const coldCompletenessTailSettle = 3 * time.Minute
+
+// settledLastClosedBucketMs returns the newest bucket that closed at least
+// coldCompletenessTailSettle ago, stepping back as many buckets as the timeframe needs.
+func settledLastClosedBucketMs(nowMs int64, timeframe string, tfMs int64) int64 {
+	last := lastClosedBucketMs(nowMs, timeframe, tfMs)
+	if last <= 0 || tfMs <= 0 {
+		return last
+	}
+	settleMs := coldCompletenessTailSettle.Milliseconds()
+	for nowMs-(last+tfMs) < settleMs && last-tfMs > 0 {
+		last -= tfMs
+	}
+	return last
+}
+
 // ScanScopeCompleteness measures cold-tier completeness for one scope in a single grouped
 // query: missing = expected buckets between each symbol's MIN and MAX minus rows present, so a
 // dropped bottom partition never reports a phantom gap. It also reports how many symbols
@@ -995,9 +1014,10 @@ func (q *Store) ScanScopeCompleteness(ctx context.Context, exchange, marketType,
 	}
 	defer rows.Close()
 
-	// The current bucket is still open; the one before it is the last bucket that must exist.
+	// The current bucket is still open; the one before it is the last bucket that must exist,
+	// unless it closed so recently that its cold flush may still be in flight.
 	nowMs := now.UnixMilli()
-	lastClosedMs := lastClosedBucketMs(nowMs, timeframe, tfMs)
+	lastClosedMs := settledLastClosedBucketMs(nowMs, timeframe, tfMs)
 
 	for rows.Next() {
 		var sym string
@@ -1028,29 +1048,31 @@ func (q *Store) ScanScopeCompleteness(ctx context.Context, exchange, marketType,
 	return out, nil
 }
 
-// ScanGapBuckets names EVERY closed bucket the durable tier is missing for the active
-// symbols in [from, now]. ONE window-function query returns the interior intervals and the
-// tail of every symbol; the recovery repairs those exact buckets instead of re-fetching a
-// whole window per symbol, which flooded the cold pipeline and left the visible gap waiting
-// behind thousands of re-admissions.
+// ScanGapBuckets names EVERY closed bucket the durable tier is missing in [from, now].
+// Interior gaps are returned for every symbol with rows in the window; the TAIL is returned
+// only for symbols in activeSymbols when the set is supplied (a delisted symbol is not expected
+// to keep closing buckets, and letting its tail expand would consume the output cap ahead of
+// active repairs). ONE window-function query returns both; the recovery repairs those exact
+// buckets instead of re-fetching a whole window per symbol.
 func (q *Store) ScanGapBuckets(ctx context.Context, exchange, marketType, timeframe string, from time.Time, activeSymbols map[string]struct{}) ([]candle.GapBucket, error) {
 	tfMs, ok := candle.ParseTimeframeMs(timeframe)
 	if !ok || tfMs <= 0 {
 		return nil, fmt.Errorf("unrecognized timeframe %q", timeframe)
 	}
 	nowMs := q.nowTime().UnixMilli()
-	lastClosedMs := lastClosedBucketMs(nowMs, timeframe, tfMs)
+	lastClosedMs := settledLastClosedBucketMs(nowMs, timeframe, tfMs)
 	tfMicros := tfMs * 1000
 	// `lead` over the cast is the only shape QuestDB accepts: the window function needs a
-	// numeric argument, and the cast yields microseconds. The tail rides in the same result
-	// as the one-bucket interval [MAX, lastClosed+tf) so both need the same expansion.
-	query := fmt.Sprintf(`select symbol, gap_from, next_ts from (`+
+	// numeric argument, and the cast yields microseconds. is_tail distinguishes the exact
+	// interior intervals from the tail so inactive symbols keep only their real interior holes.
+	query := fmt.Sprintf(`select symbol, gap_from, next_ts, is_tail from (`+
 		`select symbol, cast(timestamp as long) as gap_from, `+
-		`lead(cast(timestamp as long), 1) over (partition by symbol order by timestamp) as next_ts `+
+		`lead(cast(timestamp as long), 1) over (partition by symbol order by timestamp) as next_ts, `+
+		`cast(0 as long) as is_tail `+
 		`from %s where exchange=$1 and market_type=$2 and timeframe=$3 and timestamp >= $4`+
 		`) where next_ts - gap_from > %d `+
 		`union all `+
-		`select symbol, cast(max(timestamp) as long) as gap_from, %d as next_ts `+
+		`select symbol, cast(max(timestamp) as long) as gap_from, %d as next_ts, cast(1 as long) as is_tail `+
 		`from %s where exchange=$1 and market_type=$2 and timeframe=$3 and timestamp >= $4 `+
 		`group by symbol`, q.tableName, tfMicros, (lastClosedMs+tfMs)*1000, q.tableName)
 	rows, err := q.pgPool.Query(ctx, query, exchange, marketType, timeframe, from)
@@ -1061,24 +1083,46 @@ func (q *Store) ScanGapBuckets(ctx context.Context, exchange, marketType, timefr
 	defer rows.Close()
 
 	const maxScanGapBuckets = 4096
-	out := make([]candle.GapBucket, 0, 256)
+	type gapInterval struct {
+		symbol          string
+		gapFrom, nextTs int64
+		active          bool
+	}
+	intervals := make([]gapInterval, 0, 256)
 	for rows.Next() {
 		var sym string
-		var gapFrom, nextTs int64
-		if err := rows.Scan(&sym, &gapFrom, &nextTs); err != nil {
+		var gapFrom, nextTs, isTail int64
+		if err := rows.Scan(&sym, &gapFrom, &nextTs, &isTail); err != nil {
 			return nil, fmt.Errorf("questdb gap bucket scan row: %w", err)
 		}
+		// Filter before expansion so an inactive tail spanning thousands of buckets cannot
+		// consume maxScanGapBuckets and starve active interior repairs.
+		isActive := true
 		if activeSymbols != nil {
-			if _, ok := activeSymbols[sym]; !ok {
+			_, isActive = activeSymbols[sym]
+			if isTail != 0 && !isActive {
 				continue
 			}
 		}
-		for t := gapFrom/1000 + tfMs; t < nextTs/1000 && len(out) < maxScanGapBuckets; t += tfMs {
-			out = append(out, candle.GapBucket{Symbol: sym, Timestamp: t})
-		}
+		intervals = append(intervals, gapInterval{symbol: sym, gapFrom: gapFrom, nextTs: nextTs, active: isActive})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("questdb gap bucket rows: %w", err)
+	}
+	// Active rows expand before inactive ones regardless of UNION ALL order, and newer
+	// intervals first, so a large inactive interior block cannot take the cap ahead of the
+	// active visible edge.
+	sort.SliceStable(intervals, func(i, j int) bool {
+		if intervals[i].active != intervals[j].active {
+			return intervals[i].active
+		}
+		return intervals[i].nextTs > intervals[j].nextTs
+	})
+	out := make([]candle.GapBucket, 0, 256)
+	for _, iv := range intervals {
+		for t := iv.gapFrom/1000 + tfMs; t < iv.nextTs/1000 && len(out) < maxScanGapBuckets; t += tfMs {
+			out = append(out, candle.GapBucket{Symbol: iv.symbol, Timestamp: t})
+		}
 	}
 	// Newest first: a bounded repair pass must close the visible edge before old history.
 	sort.Slice(out, func(i, j int) bool { return out[i].Timestamp > out[j].Timestamp })

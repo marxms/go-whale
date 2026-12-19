@@ -21,6 +21,102 @@ func completenessWireFields() []pgproto3.FieldDescription {
 	}
 }
 
+func TestSettledLastClosedBucketMs_DefersTailByTimeframe(t *testing.T) {
+	tests := []struct {
+		name      string
+		timeframe string
+		now       time.Time
+		want      time.Time
+	}{
+		{
+			name: "5m at boundary+28s steps back", timeframe: "5m",
+			now:  time.Date(2026, 12, 17, 20, 30, 28, 0, time.UTC),
+			want: time.Date(2026, 12, 17, 20, 20, 0, 0, time.UTC),
+		},
+		{
+			name: "5m next scan at +5m28 still steps back for the newer bucket", timeframe: "5m",
+			now:  time.Date(2026, 12, 17, 20, 35, 28, 0, time.UTC),
+			want: time.Date(2026, 12, 17, 20, 25, 0, 0, time.UTC),
+		},
+		{
+			name: "15m at boundary+28s steps back", timeframe: "15m",
+			now:  time.Date(2026, 12, 17, 20, 30, 28, 0, time.UTC),
+			want: time.Date(2026, 12, 17, 20, 0, 0, 0, time.UTC),
+		},
+		{
+			name: "5m just before settle boundary steps back", timeframe: "5m",
+			now:  time.Date(2026, 12, 17, 20, 32, 59, 0, time.UTC),
+			want: time.Date(2026, 12, 17, 20, 20, 0, 0, time.UTC),
+		},
+		{
+			name: "5m at exactly settle boundary keeps bucket", timeframe: "5m",
+			now:  time.Date(2026, 12, 17, 20, 33, 0, 0, time.UTC),
+			want: time.Date(2026, 12, 17, 20, 25, 0, 0, time.UTC),
+		},
+		{
+			name: "15m at +5m28 keeps the settled bucket", timeframe: "15m",
+			now:  time.Date(2026, 12, 17, 20, 35, 28, 0, time.UTC),
+			want: time.Date(2026, 12, 17, 20, 15, 0, 0, time.UTC),
+		},
+		{
+			name: "1w at boundary+28s steps back", timeframe: "1w",
+			now:  time.Date(2026, 12, 14, 0, 0, 28, 0, time.UTC),
+			want: time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name: "1w at +5m28 keeps the settled bucket", timeframe: "1w",
+			now:  time.Date(2026, 12, 14, 0, 5, 28, 0, time.UTC),
+			want: time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name: "1m below settle steps back multiple buckets", timeframe: "1m",
+			now:  time.Date(2026, 12, 17, 20, 30, 28, 0, time.UTC),
+			want: time.Date(2026, 12, 17, 20, 26, 0, 0, time.UTC),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tfMs, ok := candle.ParseTimeframeMs(tt.timeframe)
+			if !ok {
+				t.Fatalf("unrecognized timeframe %q", tt.timeframe)
+			}
+			got := settledLastClosedBucketMs(tt.now.UnixMilli(), tt.timeframe, tfMs)
+			if got != tt.want.UnixMilli() {
+				t.Fatalf("settledLastClosedBucketMs=%s want %s", time.UnixMilli(got).UTC(), tt.want)
+			}
+		})
+	}
+}
+
+func TestScanScopeCompleteness_DefersTailBucketInFlight(t *testing.T) {
+	const timeframe = "5m"
+	lastStored := time.Date(2026, 12, 17, 20, 20, 0, 0, time.UTC)
+	stamp := lastStored.Format("2006-01-02 15:04:05")
+	store := newColdWireStore(t, coldWireFixture{
+		fields: completenessWireFields(),
+		rows: [][][]byte{{
+			[]byte("BTC/USDT"), []byte(stamp), []byte(stamp), []byte("1"),
+		}},
+	})
+	store.now = func() time.Time { return time.Date(2026, 12, 17, 20, 30, 28, 0, time.UTC) }
+	got, err := store.ScanScopeCompleteness(context.Background(), "binance", "future", timeframe, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SymbolsPresent != 1 || got.SymbolsWithGaps != 0 || got.MissingBuckets != 0 {
+		t.Fatalf("recently closed bucket counted as gap: %+v", got)
+	}
+
+	store.now = func() time.Time { return time.Date(2026, 12, 17, 20, 35, 28, 0, time.UTC) }
+	got, err = store.ScanScopeCompleteness(context.Background(), "binance", "future", timeframe, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SymbolsPresent != 1 || got.SymbolsWithGaps != 1 || got.MissingBuckets != 1 {
+		t.Fatalf("settled missing bucket not reported: %+v", got)
+	}
+}
+
 // TestScanScopeCompleteness_CountsTailToLastClosedBucket is the guard for the false "0 missing"
 // measured while the cold tier was stopped. MIN and MAX stop together when writes stop, so
 // expected-minus-present over each symbol's own window returns zero while every bucket after
