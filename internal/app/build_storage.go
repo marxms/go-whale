@@ -127,6 +127,9 @@ func (a *App) buildStorage(cfg config.Config, tfReg *candle.TimeframeRegistry, m
 				// Standing cold DATA-completeness invariant (closes the +20h blind spot).
 				a.coldCompleteness = engine.NewColdCompletenessMonitor(qdbStore, redisStore, tfReg, 0, a.log)
 				a.coldCompleteness.SetMetrics(a.engineMetrics)
+				// Let autoSubscribe clear stale Redis active symbols and register the boot fleet
+				// before the first completeness pass reads Redis; 10s is well below the 5m cadence.
+				a.coldCompleteness.SetInitialScanDelay(10 * time.Second)
 				// A parent's mark is its children's claim: reconcile the last closed parent of
 				// every derived TF on the same 5m fleet walk, so an orphaned mark cannot keep
 				// silencing the decision that reads exactly that bucket.

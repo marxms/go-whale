@@ -260,12 +260,7 @@ func (a *App) runPeriodicDiscovery(exCfg config.ExchangeConfig, interval time.Du
 						a.extendKlineFeed(exCfg.ID, string(marketType), subscribed)
 
 						for _, sym := range subscribed {
-							seedResult := recovery.SeedAllTimeframesMultiWithResult(
-								a.streamCtx, a.recoveryMetrics, a.store, restClient, a.restBudget,
-								exCfg.ID, marketType, valid, sym,
-								a.cfg.CandleEngine.BufferSizes,
-								a.tfReg,
-							)
+							seedResult := a.seedDiscoveredSymbol(a.streamCtx, exCfg.ID, marketType, valid, restClient, sym)
 
 							// ROLLBACK IS A VERDICT ABOUT THE SYMBOL, so it may only fire when the
 							// failure was about the symbol. A rate limit is about US: it fails
@@ -513,4 +508,17 @@ func (a *App) timeframes() []string {
 		return a.tfReg.All()
 	}
 	return a.cfg.CandleEngine.Timeframes
+}
+
+// seedDiscoveredSymbol seeds one newly discovered symbol while keeping it marked as
+// seeding, so the completeness monitor skips its empty buckets until the seed ends.
+func (a *App) seedDiscoveredSymbol(ctx context.Context, exchangeID string, marketType market.MarketType, valid map[string]struct{}, restClient *venue.Client, sym string) *recovery.SeedResult {
+	a.seedTracker.Begin(exchangeID, string(marketType), sym)
+	defer a.seedTracker.End(exchangeID, string(marketType), sym)
+	return recovery.SeedAllTimeframesMultiWithResult(
+		ctx, a.recoveryMetrics, a.store, restClient, a.restBudget,
+		exchangeID, marketType, valid, sym,
+		a.cfg.CandleEngine.BufferSizes,
+		a.tfReg,
+	)
 }

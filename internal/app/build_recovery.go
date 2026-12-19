@@ -35,6 +35,7 @@ func (a *App) buildRecovery(cfg config.Config, tfReg *candle.TimeframeRegistry) 
 		// a hole in the history. The monitor turns that gap into a bounded backfill.
 		if a.coldCompleteness != nil {
 			a.coldCompleteness.SetGapEnqueuer(a.gapRecovery)
+			a.coldCompleteness.SetSeedTracker(&a.seedTracker)
 		}
 		// The history adapter is injected here: recovery only knows the HistorySource
 		// port, so the venue adapter import stays in the composition root.

@@ -25,6 +25,9 @@ type Metrics struct {
 	ColdSymbolsWithGaps func(exchange, marketType, timeframe string, v float64)
 	ColdSymbolsExpected func(exchange, marketType, timeframe string, v float64)
 	ColdSymbolsAbsent   func(exchange, marketType, timeframe string, v float64)
+	// ColdSeedInflightSkippedTotal counts gap buckets skipped because that symbol's initial
+	// seed was still running; the next scan after seed completion retries any real gap.
+	ColdSeedInflightSkippedTotal func(exchange, marketType, timeframe string, n float64)
 
 	DurableRows               func(timeframe string, v float64)
 	DurableMissingBuckets     func(timeframe string, v float64)
@@ -183,6 +186,12 @@ func (m Metrics) setColdSymbolsExpected(exchange, marketType, timeframe string, 
 func (m Metrics) setColdSymbolsAbsent(exchange, marketType, timeframe string, v float64) {
 	if m.ColdSymbolsAbsent != nil {
 		m.ColdSymbolsAbsent(exchange, marketType, timeframe, v)
+	}
+}
+
+func (m Metrics) addColdSeedInflightSkipped(exchange, marketType, timeframe string, n float64) {
+	if m.ColdSeedInflightSkippedTotal != nil {
+		m.ColdSeedInflightSkippedTotal(exchange, marketType, timeframe, n)
 	}
 }
 

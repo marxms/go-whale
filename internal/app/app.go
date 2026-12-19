@@ -173,6 +173,7 @@ type App struct {
 	// CONSTRUCTION and not in `Run`. The rule lives in the QuestDB adapter.
 	bootMigration    questdb.BootMigrationOutcome
 	coldCompleteness *engine.ColdCompletenessMonitor
+	seedTracker      seedInFlight
 	// marginBrackets holds the tier-1 maintenance margin rate per symbol, reloaded on a
 	// timer and served alongside the subscription catalog.
 	marginBrackets    *binancerest.MarginBracketCatalog

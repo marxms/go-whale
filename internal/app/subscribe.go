@@ -201,6 +201,12 @@ func (a *App) autoSubscribe(ctx context.Context) {
 			}
 			valid := market.ValidSymbolsFiltered(mkts, marketTypeFilter)
 
+			// Mark the whole boot fleet before registering active symbols so queued seeds
+			// are not reported as permanent gaps by the completeness monitor.
+			for _, symbol := range symbols {
+				a.seedTracker.Begin(exCfg.ID, string(marketType), symbol)
+			}
+
 			// successCount counts symbols that both subscribed and seeded cleanly; seed
 			// failures are tracked separately because they leave a degraded, not healthy, state.
 			successCount := 0
@@ -307,6 +313,7 @@ func (a *App) autoSubscribe(ctx context.Context) {
 				if batchAttached == 0 {
 					if err := a.manager.Subscribe(ctx, symbol, exCfg.ID, marketType); err != nil {
 						a.logger().Error("failed to subscribe", "symbol", symbol, "error", err)
+						a.seedTracker.End(exCfg.ID, string(marketType), symbol)
 						a.streamMetrics.IncStartupFailure(exCfg.ID, metricMarket, streaming.StartupStageSubscribe)
 						countMu.Lock()
 						subscribeErrorCount++
@@ -329,6 +336,7 @@ func (a *App) autoSubscribe(ctx context.Context) {
 
 				symbol := symbol
 				seedGrp.Go(func() error {
+					defer a.seedTracker.End(exCfg.ID, string(marketType), symbol)
 					// Wait for this symbol's stream to deliver before snapshotting, so the REST
 					// and live windows overlap. The scope-wide deadline bounds the wait.
 					if !recovery.AwaitSymbolDelivery(ctx, probe, exCfg.ID, string(marketType), symbol, deliveryDeadline, recovery.BootDeliveryPoll) {

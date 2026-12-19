@@ -55,6 +55,20 @@ type ColdCompletenessMonitor struct {
 	// goroutine and no second enumeration of the subscriptions. It returns how many parents it
 	// rebuilt so the pass can log one line instead of one per symbol.
 	reconcile func(exchange, marketType, symbol string, nowMs int64) int
+
+	// seeds reports symbols whose initial seed is still in flight. The scan skips only those
+	// symbols while the seed runs; the seed completion clears the mark and the next pass
+	// enqueues whatever is genuinely missing.
+	seeds seedInFlightTracker
+	// initialScanDelay lets the boot subscribe path clear stale active symbols and register the
+	// fleet before the first completeness pass reads Redis; 0 keeps the immediate first scan
+	// used by tests and callers that already control ordering.
+	initialScanDelay time.Duration
+}
+
+// seedInFlightTracker is the read-only seam the app-owned in-flight seed registry implements.
+type seedInFlightTracker interface {
+	IsSeeding(exchange, marketType, symbol string) bool
 }
 
 // ColdGapEnqueueWindow bounds the backfill a detected interior gap triggers. It covers the
@@ -109,6 +123,14 @@ func (m *ColdCompletenessMonitor) SetDerivedReconciler(fn func(exchange, marketT
 	m.reconcile = fn
 }
 
+// SetSeedTracker injects the in-flight seed registry. Composition root only; nil leaves the scan unchanged.
+func (m *ColdCompletenessMonitor) SetSeedTracker(tracker seedInFlightTracker) { m.seeds = tracker }
+
+// SetInitialScanDelay delays only the first scan; subsequent scans use the normal interval.
+func (m *ColdCompletenessMonitor) SetInitialScanDelay(delay time.Duration) {
+	m.initialScanDelay = delay
+}
+
 // SetMetrics injects the observability port. The composition root calls it before Start.
 func (m *ColdCompletenessMonitor) SetMetrics(metrics Metrics) { m.metrics = metrics }
 
@@ -128,8 +150,17 @@ func (m *ColdCompletenessMonitor) Start(ctx context.Context) {
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		// Immediate first scan so the gauges reflect reality without waiting a full
-		// interval — no cold-start blind spot after a restart.
+		if m.initialScanDelay > 0 {
+			timer := time.NewTimer(m.initialScanDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+		// Immediate first scan (after the optional boot grace) so the gauges reflect
+		// reality without waiting a full interval — no cold-start blind spot after a restart.
 		if err := m.scanOnce(ctx); err != nil {
 			logger.OrDiscard(m.log).Warn("cold completeness: initial scan failed", "error", err)
 		}
@@ -198,6 +229,14 @@ func (m *ColdCompletenessMonitor) scanOnce(ctx context.Context) error {
 		var scopeMissing int64
 		// Only the symbols with a measured gap enter the repair, not the whole active set.
 		gapSymbols := make(map[string]struct{})
+		seedingInScope := 0
+		if m.seeds != nil {
+			for symbol := range activeByScope[scope] {
+				if m.seeds.IsSeeding(scope[0], scope[1], symbol) {
+					seedingInScope++
+				}
+			}
+		}
 		for _, tf := range m.tfReg.All() {
 			res, err := m.cold.ScanScopeCompleteness(ctx, scope[0], scope[1], tf, activeByScope[scope])
 			if err != nil {
@@ -209,25 +248,29 @@ func (m *ColdCompletenessMonitor) scanOnce(ctx context.Context) error {
 			for _, sym := range res.GapSymbols {
 				gapSymbols[sym] = struct{}{}
 			}
-			m.metrics.setColdMissingBuckets(scope[0], scope[1], tf, float64(res.MissingBuckets))
-			m.metrics.setColdSymbolsWithGaps(scope[0], scope[1], tf, float64(res.SymbolsWithGaps))
+			if seedingInScope == 0 {
+				m.metrics.setColdMissingBuckets(scope[0], scope[1], tf, float64(res.MissingBuckets))
+				m.metrics.setColdSymbolsWithGaps(scope[0], scope[1], tf, float64(res.SymbolsWithGaps))
+			}
 
-			// Clamped at zero rather than allowed to go negative. The scan can legitimately
-			// return MORE symbols than are currently subscribed — a symbol deranked minutes
-			// ago still has rows inside the 48h window — and a negative "absent" would be
-			// nonsense on a dashboard. Over-reporting present is not the failure being
-			// detected here; reporting absent as present is.
+			// Clamped at zero rather than allowed to go negative: symbols delisted inside the
+			// window can still be counted as present (expected 3, present 4 -> absent 0), and
+			// under-reporting absent is safer than reporting a phantom outage.
+			m.metrics.setColdSymbolsExpected(scope[0], scope[1], tf, float64(expected))
 			absent := expected - res.SymbolsPresent
+			if seedingInScope > 0 {
+				// Symbols still seeding are excluded from the denominator: their missing rows
+				// are expected until the seed ends and clears the mark.
+				absent = expected - seedingInScope - res.SymbolsPresent
+			}
 			if absent < 0 {
 				absent = 0
 			}
-			m.metrics.setColdSymbolsExpected(scope[0], scope[1], tf, float64(expected))
 			m.metrics.setColdSymbolsAbsent(scope[0], scope[1], tf, float64(absent))
 
-			// The catastrophic case gets a log line, not just a series. A scope where the cold
-			// tier answered for NOT ONE subscribed symbol must be legible to someone reading logs
-			// before they ever open a dashboard.
-			if expected > 0 && res.SymbolsPresent == 0 {
+			// The catastrophic case gets a log line, not just a series — a scope where the
+			// cold tier answered for NOT ONE subscribed symbol is legible in logs alone.
+			if seedingInScope == 0 && expected > 0 && res.SymbolsPresent == 0 {
 				logger.OrDiscard(m.log).Error("cold completeness: cold tier holds no rows for any subscribed symbol; the write path is down",
 					"exchange", scope[0],
 					"market_type", scope[1],
@@ -279,12 +322,9 @@ func (m *ColdCompletenessMonitor) enqueueExactGaps(ctx context.Context, scope [2
 				"exchange", scope[0], "market_type", scope[1], "timeframe", tf, "error", err)
 			return false
 		}
-		if len(buckets) == 0 {
-			continue
-		}
 		// A weekend on a tokenized stock (or a halt) is not a hole: the venue already said
-		// it has nothing. Skipping the marked buckets is what stops the every-scan re-enqueue.
-		seen, filtered := len(buckets), 0
+		// it has nothing. Skipping the marked buckets stops the every-scan re-enqueue.
+		seen := len(buckets)
 		if checker, ok := enq.(emptyBucketChecker); ok {
 			kept := buckets[:0]
 			for _, b := range buckets {
@@ -292,25 +332,43 @@ func (m *ColdCompletenessMonitor) enqueueExactGaps(ctx context.Context, scope [2
 					kept = append(kept, b)
 				}
 			}
-			filtered = seen - len(buckets)
 			buckets = kept
-			// THE GAUGE COUNTS REPAIRABLE BUCKETS. A span the venue already answered
-			// "no data" for is complete by definition; leaving it in cold_missing_buckets
-			// made a correct system report a permanent hole (weekends on tokenized stocks).
-			symbols := make(map[string]struct{}, 8)
+		}
+		if m.seeds != nil {
+			kept := buckets[:0]
+			skipped := 0
+			skippedSymbols := make(map[string]struct{}, 4)
 			for _, b := range buckets {
-				symbols[b.Symbol] = struct{}{}
+				if m.seeds.IsSeeding(scope[0], scope[1], b.Symbol) {
+					skipped++
+					skippedSymbols[b.Symbol] = struct{}{}
+					continue
+				}
+				kept = append(kept, b)
 			}
-			m.metrics.setColdMissingBuckets(scope[0], scope[1], tf, float64(len(buckets)))
-			m.metrics.setColdSymbolsWithGaps(scope[0], scope[1], tf, float64(len(symbols)))
-			if len(buckets) == 0 {
-				continue
+			buckets = kept
+			if skipped > 0 {
+				logger.OrDiscard(m.log).Info("cold completeness: seed in-flight skipped",
+					"exchange", scope[0], "market_type", scope[1], "timeframe", tf,
+					"buckets", skipped, "symbols", len(skippedSymbols))
+				m.metrics.addColdSeedInflightSkipped(scope[0], scope[1], tf, float64(skipped))
 			}
 		}
-		if filtered > 0 || seen > 500 {
+		// The exact scan is authoritative when it succeeds, so the gauges always count the
+		// repairable set — including writing 0 when every reported bucket was filtered out.
+		symbols := make(map[string]struct{}, 8)
+		for _, b := range buckets {
+			symbols[b.Symbol] = struct{}{}
+		}
+		m.metrics.setColdMissingBuckets(scope[0], scope[1], tf, float64(len(buckets)))
+		m.metrics.setColdSymbolsWithGaps(scope[0], scope[1], tf, float64(len(symbols)))
+		if len(buckets) == 0 {
+			continue
+		}
+		if seen > len(buckets) || seen > 500 {
 			logger.OrDiscard(m.log).Info("cold completeness: exact gap scan",
 				"exchange", scope[0], "market_type", scope[1], "timeframe", tf,
-				"seen", seen, "filtered_confirmed_empty", filtered, "kept", len(buckets))
+				"seen", seen, "filtered", seen-len(buckets), "kept", len(buckets))
 		}
 		tfMs, _ := candle.ParseTimeframeMs(tf)
 		bySymbol := make(map[string][]int64, len(buckets))
@@ -362,12 +420,25 @@ func (m *ColdCompletenessMonitor) enqueueGapBackfill(scope [2]string, missing in
 		return
 	}
 	now := m.now()
-	if last, ok := m.lastGapEnqueue[scope]; ok && now.Sub(last) < ColdGapEnqueueCooldown {
+	symbols := make([]string, 0, len(gaps))
+	skippedSeeds := 0
+	for symbol := range gaps {
+		if m.seeds != nil && m.seeds.IsSeeding(scope[0], scope[1], symbol) {
+			skippedSeeds++
+			continue
+		}
+		symbols = append(symbols, symbol)
+	}
+	if skippedSeeds > 0 {
+		logger.OrDiscard(m.log).Info("cold completeness: seed in-flight skipped fallback",
+			"exchange", scope[0], "market_type", scope[1],
+			"symbols", skippedSeeds, "remaining", len(symbols))
+	}
+	if len(symbols) == 0 {
 		return
 	}
-	symbols := make([]string, 0, len(gaps))
-	for symbol := range gaps {
-		symbols = append(symbols, symbol)
+	if last, ok := m.lastGapEnqueue[scope]; ok && now.Sub(last) < ColdGapEnqueueCooldown {
+		return
 	}
 	m.lastGapEnqueue[scope] = now
 	m.gap.EnqueueBatch(scope[0], scope[1], symbols, now.Add(-ColdGapEnqueueWindow), now)
