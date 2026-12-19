@@ -88,6 +88,21 @@ func newLifecycleApp(t *testing.T, cfg config.Config, opts ...appOption) *App {
 	return app
 }
 
+// confirmedPubSubChannel subscribes to channel and waits for the SUBSCRIBE reply.
+// go-redis Client.Subscribe only writes the command, so a PUBLISH sent on another
+// connection can reach the server before the subscription exists.
+func confirmedPubSubChannel(t *testing.T, addr, channel string) <-chan *redis.Message {
+	t.Helper()
+	client := redis.NewClient(&redis.Options{Addr: addr})
+	t.Cleanup(func() { _ = client.Close() })
+	pubsub := client.Subscribe(context.Background(), channel)
+	t.Cleanup(func() { _ = pubsub.Close() })
+	if _, err := pubsub.Receive(context.Background()); err != nil {
+		t.Fatalf("subscribe confirmation for %s: %v", channel, err)
+	}
+	return pubsub.Channel()
+}
+
 // freeTCPPort reserves a port, releases it, and returns it as a string. Run builds its
 // own http.Server from cfg.Port, so the test needs a port that is free at that instant.
 func freeTCPPort(t *testing.T) string {
@@ -730,14 +745,8 @@ func TestLifecycle_CandleClosePublishesOrderedSequenceToRedisPubSub(t *testing.T
 	cfg, mr := lifecycleConfig(t)
 	app := newLifecycleApp(t, cfg)
 
-	subscriber := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = subscriber.Close() })
 	channel := realtime.Channel(cfg.RealtimeChannelPrefix, realtime.EventCandleClose)
-	pubsub := subscriber.Subscribe(context.Background(), channel)
-	t.Cleanup(func() { _ = pubsub.Close() })
-	// Subscribe returns after the server confirmed the subscription, so no publish can
-	// be missed by a race here.
-	messages := pubsub.Channel()
+	messages := confirmedPubSubChannel(t, mr.Addr(), channel)
 
 	const events = 64
 	key := engine.CompositeKey{Exchange: "binance", MarketType: "future", Symbol: "BTC/USDT", Timeframe: "5m"}
@@ -876,12 +885,8 @@ func TestLifecycle_ShutdownDrainsTheProducerTailAndIsIdempotent(t *testing.T) {
 	cfg, mr := lifecycleConfig(t)
 	app := newLifecycleApp(t, cfg)
 
-	subscriber := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = subscriber.Close() })
 	channel := realtime.Channel(cfg.RealtimeChannelPrefix, realtime.EventCandleClose)
-	pubsub := subscriber.Subscribe(context.Background(), channel)
-	t.Cleanup(func() { _ = pubsub.Close() })
-	messages := pubsub.Channel()
+	messages := confirmedPubSubChannel(t, mr.Addr(), channel)
 
 	const events = 32
 	key := engine.CompositeKey{Exchange: "binance", MarketType: "future", Symbol: "ETH/USDT", Timeframe: "5m"}
