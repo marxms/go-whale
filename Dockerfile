@@ -2,7 +2,7 @@
 # Images are pinned by tag and manifest-list digest. The digests were verified
 # with `docker buildx imagetools inspect` on 2026-11-05; the golang base was
 # re-verified for 1.26.12 on 2026-12-15.
-FROM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS build
+FROM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS build
 
 ARG VERSION=0.1.0
 ARG COMMIT=unknown
