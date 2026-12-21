@@ -651,7 +651,7 @@ func (h *MarketDataHandler) derivativesSeries(
 	deadline, cancel := context.WithTimeout(ctx, orcamento)
 	defer cancel()
 
-	to := time.Now().UTC()
+	to := time.UnixMilli(h.now()).UTC()
 	from := to.Add(-time.Duration(int64(limit)*tfMs) * time.Millisecond)
 	series, err := h.derivWindow.Series(deadline, derivatives.DerivativesScope{
 		// THE SOURCE IS A TERM OF THE DURABLE QUERY, NOT ORNAMENT. `QueryDerivativesRange`

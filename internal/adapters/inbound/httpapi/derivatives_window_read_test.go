@@ -141,14 +141,20 @@ func TestDurableRead_DeepWindowReachesTheColdTier(t *testing.T) {
 // TestDurableRead_ShallowWindowSkipsTheColdTier is the other half of the decision: a window
 // that fits in the warm horizon cannot pay the price of opening partitions.
 func TestDurableRead_ShallowWindowSkipsTheColdTier(t *testing.T) {
-	now := time.Now().UTC()
+	// The handler and the fixture must share ONE clock: using time.Now() twice made the
+	// point at now-7d fall just before the handler's from when the two calls crossed a
+	// millisecond boundary, turning the expected warm-only read into a cold query.
+	const nowMs = int64(1_792_368_000_000) // 2026-10-19T00:00:00Z
+	now := time.UnixMilli(nowMs).UTC()
 	// THE WARM TIER REALLY COVERS the 7 requested days. A double that declares a 200-day
 	// horizon and delivers ONE point makes the read believe the declaration; that is the
 	// defect.
 	hot := &windowHot{series: dailySeries(now, 10, "binance")}
 	cold := &windowCold{}
+	handler := handlerWithWindow(hot, cold, hot.series)
+	handler.nowMs = func() int64 { return nowMs }
 
-	if _, err := handlerWithWindow(hot, cold, hot.series).derivativesSeries(
+	if _, err := handler.derivativesSeries(
 		context.Background(), "binance", "future", "BTC/USDT", "1d", 7,
 	); err != nil {
 		t.Fatalf("read returned an error: %v", err)
