@@ -267,7 +267,7 @@ func TestRestartPartitionClosesOnlyTheVictim(t *testing.T) {
 			t.Fatalf("symbol %s was not remapped to a live partition", symbol)
 		}
 	}
-	if connections.Load() <= before {
+	if !waitFor(t, 2*time.Second, func() bool { return connections.Load() > before }) {
 		t.Fatal("the victim was not re-dialed: no new connection reached the server")
 	}
 }
