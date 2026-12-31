@@ -1,0 +1,28 @@
+name: reviewer
+role: reviewer
+model:
+  role: reviewer
+  temperature: 0.0
+  context: 64000
+  max_output_tokens: 2000
+prompt:
+  file: prompts/reviewer.md
+tools:
+  allow: [ls, read_file, glob, grep, submit_result]
+  deny: [write_file, edit_file, execute, task, js_eval]
+skills: []
+mcp:
+  servers: []
+budget:
+  max_usd: 0.60
+  max_tokens: 60000
+  max_model_calls: 20
+  max_tool_calls: 60
+  wall_clock_s: 600
+verifier:
+  proof_commands: []
+  require_exit_zero: true
+sandbox:
+  image: fabulous-sandbox:dev
+  workdir: /workspace
+approvals: []
