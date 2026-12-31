@@ -1,0 +1,8 @@
+# Copy to the target repository's .github/CODEOWNERS and replace the owner.
+# The operator login must match GITHUB_OPERATOR_LOGIN and .fabulous.toml.
+/tests/ @marxms
+/.github/workflows/ @marxms
+/CODEOWNERS @marxms
+/.github/CODEOWNERS @marxms
+/agents/ @marxms
+/.fabulous.toml @marxms
