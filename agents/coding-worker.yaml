@@ -1,0 +1,45 @@
+name: coding-worker
+role: worker
+model:
+  role: worker
+  temperature: 0.1
+  context: 64000
+  max_output_tokens: 4000
+prompt:
+  file: prompts/coding-worker.md
+tools:
+  allow:
+  - ls
+  - read_file
+  - write_file
+  - edit_file
+  - glob
+  - grep
+  - execute
+  - write_todos
+  - proof_run
+  - submit_result
+  deny:
+  - task
+  - js_eval
+skills: []
+mcp:
+  servers: []
+budget:
+  max_usd: 2.0
+  max_tokens: 250000
+  max_model_calls: 60
+  max_tool_calls: 200
+  wall_clock_s: 1800
+rubric:
+  file: rubrics/coding-worker.md
+  advisory: true
+verifier:
+  agent: reviewer
+  proof_commands:
+  - go test -count=1 ./...
+  require_exit_zero: true
+sandbox:
+  image: fabulous-sandbox-go:dev
+  workdir: /workspace
+approvals: []
