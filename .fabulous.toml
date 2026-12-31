@@ -1,0 +1,17 @@
+# fabulous-sdlc target config (committed; read from the cloned target repo).
+[project]
+label_ready = "fabulous:ready"
+label_pr = "fabulous:pr"
+branch_prefix = "fabulous/issue-"
+default_agent = "coding-worker"
+max_ci_rounds = 3
+max_attempts = 3
+
+[github]
+required_checks = ["verify (Go 1.26.12)", "gitleaks", "govulncheck", "schema (QuestDB 8.2.3)", "integration (Redis + QuestDB)", "compose smoke (Redis + GoWhale)"]
+ci_app_id = 15368
+operator_login = "marxms"
+
+[budget]
+monthly_usd = 100.0
+balance_floor_usd = 5.0
